@@ -24,5 +24,11 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"] }
 toml = "1"
 
+[dev-dependencies]
+# The integration tests: a blocking client for the homeserver, and the
+# signal that ends a server they start with them.
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+
 [profile.release]
 strip = true

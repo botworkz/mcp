@@ -58,8 +58,7 @@ more than a sync gives, one when a gap had to be skipped, and one when the
 rooms can't be followed at all (and one when they can again).
 
 A homeserver's sync can pass a message over: its answer is past the message,
-and without it (seen with continuwuity 26.11.1;
-`tests/sync-skip-probe` shows it). So the bridge also reads the history of a
+and without it (seen with continuwuity 26.11.1). So the bridge also reads the history of a
 room after each sync that said something of it, and of every room each
 `bridge.recheck` seconds (60; 0 for never) and at its start. A message that is
 there and that the next sync does not give is delivered then, once, with the
@@ -73,21 +72,28 @@ To use it, name it as an MCP server in the client:
 ## Building and testing
 
     cargo build
-    cargo test                  # the unit tests
-    TMPDIR=~/scratch tests/matrix-bridge-test   # a short TMPDIR: the socket's path is in it
+    cargo test                                  # unit and integration tests
+    CONDUWUIT=/path/to/conduwuit cargo test     # and against a real homeserver
 
-The last is the test of the whole: it starts a homeserver of its own
-(continuwuity, as `conduwuit` on the `PATH`) on a spare port with a database
-under `$TMPDIR`, runs the bridge against it as a session would, and removes it
-all afterwards. It needs Python 3.11 or later and nothing else. The names in
-it come from `config.example.toml`. `--bridge COMMAND` (or `$MATRIX_BRIDGE`)
-runs it against another build.
+The integration tests run the bridge as a session does, on its stdin and
+stdout, against homeservers in the test, each with a directory of its own
+under `$TMPDIR` (keep it short: the bridge's socket is in it):
 
-`tests/fake-homeserver-test` runs the bridge against a homeserver that is
-none: a small HTTP server in the test, which answers a sync with what a case
-gives it. It is for what a real homeserver will not send on or do: answers
-that are not made as they should be, errors, a server that says to wait, and
-sizes. It takes the same `--bridge`, and the names of the cases to run.
+- `tests/fake_homeserver.rs`: a homeserver that is none, which answers a sync
+  with what a case gives it. It is for what a real homeserver will not send
+  on or do: answers that are not made as they should be, errors, a server
+  that says to wait, and sizes.
+- `tests/fake_walk.rs`: a model of a homeserver that keeps rooms, members,
+  invitations, direct chats, media and syncs from places as one does, which
+  can go away and come back. The bridge is walked through as a session uses
+  it, with the names of `config.example.toml`.
+- `tests/homeserver.rs`: what only a real homeserver can say: registration,
+  `adduser` and `login`, its places across its own restart, a timeline it
+  says is limited, and a sync from a place it never gave. It starts
+  continuwuity (`$CONDUWUIT`, or `conduwuit` on the `PATH`) on a spare port
+  and stops it again. Without one the test says so and passes; with
+  `$CONDUWUIT` set, a server that can't be used fails it. CI runs it with a
+  pinned build of continuwuity.
 
 `tests/format-cases.json` is markdown and the Matrix HTML it should become,
 which the unit tests hold the formatter to.
