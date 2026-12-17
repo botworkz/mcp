@@ -1,7 +1,7 @@
 ARG BINARY_SOURCE=source
 
 
-FROM rust:1.97-bookworm AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /workspace/echo
 COPY echo /workspace/echo
 COPY VERSION /workspace
@@ -24,7 +24,7 @@ COPY .ci-prebuilt/echo/botwork-mcp-echo /botwork-mcp-echo
 FROM ${BINARY_SOURCE} AS binary-source
 
 
-FROM gcr.io/distroless/base-nossl-debian12:nonroot
+FROM gcr.io/distroless/base-nossl-debian12:nonroot@sha256:be40c00dfabd86576d92666e87e406714d5618342de1a0c213ad232de255172e
 ARG GIT_SHA=""
 ARG BOTWORK_VERSION=""
 LABEL org.opencontainers.image.revision="${GIT_SHA}"

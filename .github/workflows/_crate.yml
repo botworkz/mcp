@@ -8,6 +8,14 @@ on:
       crate:
         required: true
         type: string
+      # Whether the crate is a service with a runtime image: its Dockerfile is
+      # linted, built, smoke-tested over MCP and handed to the publish job. A
+      # crate without one (a stdio MCP server) gets fmt, clippy, tests and a
+      # release build.
+      image:
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -22,15 +30,17 @@ jobs:
       DOCKERFILE: ${{ inputs.crate }}/Dockerfile
 
     steps:
-    - uses: actions/checkout@v4
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
       with:
+        toolchain: 1.100.1
         components: rustfmt, clippy
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       with:
         workspaces: |
           ${{ inputs.crate }}
-    - uses: docker/setup-buildx-action@v3
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      if: inputs.image
 
     - name: cargo fmt
       run: |
@@ -59,29 +69,36 @@ jobs:
         cargo build --release --locked
 
     - name: Install hadolint
+      if: inputs.image
       run: |
         set -euo pipefail
         HADOLINT_VERSION=v2.12.0
+        HADOLINT_SHA256=56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010
         curl -fsSL -o /usr/local/bin/hadolint \
           "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-Linux-x86_64"
+        echo "${HADOLINT_SHA256}  /usr/local/bin/hadolint" | sha256sum -c -
         chmod +x /usr/local/bin/hadolint
         hadolint --version
 
     - name: Lint Dockerfile
+      if: inputs.image
       run: hadolint --failure-threshold error "$DOCKERFILE"
 
     - name: Stage prebuilt binary
+      if: inputs.image
       run: |
         set -euo pipefail
         install -D -m 0755 "$CRATE/target/release/$BINARY" ".ci-prebuilt/$CRATE/$BINARY"
 
     - name: Read VERSION
+      if: inputs.image
       id: version
       run: |
         set -euo pipefail
         echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
 
     - name: Build runtime image
+      if: inputs.image
       env:
         BOTWORK_VERSION: ${{ steps.version.outputs.version }}
       run: |
@@ -98,6 +115,7 @@ jobs:
           .
 
     - name: Verify OCI labels
+      if: inputs.image
       env:
         BOTWORK_VERSION: ${{ steps.version.outputs.version }}
       run: |
@@ -129,6 +147,7 @@ jobs:
         echo "OCI labels OK on $image: version=$actual_version revision=${actual_revision:0:7} source=$actual_source"
 
     - name: Start runtime image
+      if: inputs.image
       run: |
         set -euo pipefail
         cid="$(docker run -d --rm -p 18000:8000 "botwork/$SERVICE:ci")"
@@ -171,6 +190,7 @@ jobs:
         esac
 
     - name: MCP initialize
+      if: inputs.image
       id: initialize
       run: |
         set -euo pipefail
@@ -195,7 +215,8 @@ jobs:
         echo "payload=$payload" >> "$GITHUB_OUTPUT"
 
     - name: Assert initialize payload
-      uses: envoyproxy/toolshed/gh-actions/jq@actions-v0.3.26
+      if: inputs.image
+      uses: envoyproxy/toolshed/gh-actions/jq@ba740fc0e6b989e1c5f4f4055945238a637d71f6  # actions-v0.3.26
       with:
         input: ${{ steps.initialize.outputs.payload }}
         filter: |
@@ -205,6 +226,7 @@ jobs:
           end
 
     - name: MCP initialized + tools/list + echo call
+      if: inputs.image
       id: calls
       run: |
         set -euo pipefail
@@ -251,7 +273,8 @@ jobs:
         echo "echo=$echo_payload" >> "$GITHUB_OUTPUT"
 
     - name: Assert tools/list advertises echo
-      uses: envoyproxy/toolshed/gh-actions/jq@actions-v0.3.26
+      if: inputs.image
+      uses: envoyproxy/toolshed/gh-actions/jq@ba740fc0e6b989e1c5f4f4055945238a637d71f6  # actions-v0.3.26
       with:
         input: ${{ steps.calls.outputs.tools }}
         filter: |
@@ -261,7 +284,8 @@ jobs:
           end
 
     - name: Assert echo tools/call round-trips
-      uses: envoyproxy/toolshed/gh-actions/jq@actions-v0.3.26
+      if: inputs.image
+      uses: envoyproxy/toolshed/gh-actions/jq@ba740fc0e6b989e1c5f4f4055945238a637d71f6  # actions-v0.3.26
       with:
         input: ${{ steps.calls.outputs.echo }}
         filter: |
@@ -275,12 +299,13 @@ jobs:
           end
 
     - name: Container logs and teardown
-      if: always()
+      if: always() && inputs.image
       run: |
         [ -n "${cid:-}" ] && docker logs "$cid" || true
         [ -n "${cid:-}" ] && docker rm -f "$cid" || true
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      if: inputs.image
       with:
         name: ${{ inputs.crate }}-binary
         path: ${{ env.CRATE }}/target/release/${{ env.BINARY }}
