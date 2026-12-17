@@ -15,6 +15,21 @@ updates:
   - dependencies
   - rust
 
+# Rust — the matrix-bridge crate
+- package-ecosystem: cargo
+  directory: "/matrix-bridge"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 10
+  groups:
+    cargo-minor-patch:
+      update-types:
+      - minor
+      - patch
+  labels:
+  - dependencies
+  - rust
+
 # Dockerfile base images
 - package-ecosystem: docker
   directory: "/echo"
