@@ -22,7 +22,8 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'~');
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// For fetching the event a reaction is to: the quote is optional.
+/// For fetching the event a reaction or a reply is to, and a thread's last
+/// replies: what they give is optional.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A part of a path or a query, quoted.
@@ -512,24 +513,29 @@ impl Client {
     }
 
     /// Posts markdown. Who it names with `@name` is mentioned, and so is
-    /// everyone in `mentions`.
+    /// everyone in `mentions`. `relates` is its `m.relates_to`, if it is in a
+    /// thread or a reply.
     pub async fn send_text(
         &self,
         cfg: &Config,
         room_id: &str,
         text: &str,
         mentions: &[String],
+        relates: Option<&Value>,
     ) -> Result<String, Error> {
         let mut user_ids: std::collections::BTreeSet<String> = format::at_names(text)
             .iter()
             .map(|n| format!("@{n}:{}", cfg.server_name))
             .collect();
         user_ids.extend(mentions.iter().cloned());
-        let content = json!({
+        let mut content = json!({
             "msgtype": "m.text", "body": format::plain(text),
             "format": "org.matrix.custom.html", "formatted_body": format::to_html(text),
             "m.mentions": {"user_ids": user_ids},
         });
+        if let Some(relates) = relates {
+            content["m.relates_to"] = relates.clone();
+        }
         self.send(room_id, &content).await
     }
 
@@ -613,11 +619,37 @@ impl Client {
             q(room_id),
             q(event_id)
         );
+        self.get_soon(&path).await
+    }
+
+    /// The newest `limit` replies in the thread of `root`, the newest first,
+    /// with `EVENT_TIMEOUT` in all as `event`.
+    pub async fn thread(
+        &self,
+        room_id: &str,
+        root: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, Error> {
+        let path = format!(
+            "/_matrix/client/v1/rooms/{}/relations/{}/m.thread?dir=b&limit={limit}",
+            q(room_id),
+            q(root)
+        );
+        let page = self.get_soon(&path).await?;
+        match page.get("chunk") {
+            Some(Value::Array(chunk)) => Ok(chunk.clone()),
+            _ => Err(Error::Other("the thread's replies were not given".into())),
+        }
+    }
+
+    /// A GET that is answered within `EVENT_TIMEOUT`, retries included, or
+    /// is an error.
+    async fn get_soon(&self, path: &str) -> Result<Value, Error> {
         let fetch = async {
             let answer = request(
                 &self.url,
                 Method::GET,
-                &path,
+                path,
                 Body::None,
                 Some(&self.token),
                 EVENT_TIMEOUT,

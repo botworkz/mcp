@@ -119,13 +119,27 @@ impl Bridge {
         self.st().rooms.name(room_id)
     }
 
-    /// Keeps a message for `room_history`.
-    fn record(&self, room_id: &str, sender: &str, text: &str, event: Option<&Event>) {
+    /// Keeps a message for `room_history`: one in the thread of `thread`
+    /// says so.
+    fn record(
+        &self,
+        room_id: &str,
+        sender: &str,
+        text: &str,
+        event: Option<&Event>,
+        thread: Option<&str>,
+    ) {
         let mut st = self.st();
         let chat = st.rooms.name(room_id);
         let id = event.and_then(|e| e.event_id.as_deref());
         let ts = event.and_then(|e| e.origin_server_ts);
-        st.record.add(&chat, short(sender), text, id, ts);
+        st.record.add(
+            &chat,
+            short(sender),
+            &record::in_thread(thread, text),
+            id,
+            ts,
+        );
         if let Some(id) = id {
             st.record.remember(id, room_id, sender, text);
         }
@@ -133,10 +147,16 @@ impl Bridge {
 
     /// Keeps what the account posted for `room_history`: as `record`, with
     /// the id the server gave it, so that it can be named and reacted to.
-    fn record_mine(&self, room_id: &str, me: &str, text: &str, id: &str) {
+    fn record_mine(&self, room_id: &str, me: &str, text: &str, id: &str, thread: Option<&str>) {
         let mut st = self.st();
         let chat = st.rooms.name(room_id);
-        st.record.add(&chat, short(me), text, Some(id), None);
+        st.record.add(
+            &chat,
+            short(me),
+            &record::in_thread(thread, text),
+            Some(id),
+            None,
+        );
         st.record.remember(id, room_id, me, text);
     }
 

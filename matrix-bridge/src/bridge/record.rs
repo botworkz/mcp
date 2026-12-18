@@ -24,6 +24,25 @@ pub fn short_id(id: &str) -> &str {
     }
 }
 
+/// A message's text as a line shows it: one in a thread starts with `↳` and
+/// the short form of the thread's first message.
+pub fn in_thread(thread: Option<&str>, text: &str) -> String {
+    match thread {
+        Some(root) => format!("↳{} {text}", short_id(root)),
+        None => text.to_string(),
+    }
+}
+
+/// A line of `room_history`: when, where, which, who and what.
+fn line_at(time: &str, chat: &str, id: Option<&str>, sender: &str, text: &str) -> String {
+    one_line(&format!("[{time}] {chat} {}<{sender}> {text}", named(id)))
+}
+
+/// A line of `room_history` of a message sent at `ts`.
+pub fn line(ts: Option<f64>, chat: &str, id: Option<&str>, sender: &str, text: &str) -> String {
+    line_at(&sent_at(ts), chat, id, sender, text)
+}
+
 /// How a line names its message: by its id's short form, before the sender.
 fn named(id: Option<&str>) -> String {
     id.map(|id| format!("{} ", short_id(id)))
@@ -146,16 +165,7 @@ impl Record {
             .collect();
         let lines: Vec<String> = rows[rows.len().saturating_sub(limit)..]
             .iter()
-            .map(|r| {
-                one_line(&format!(
-                    "[{}] {} {}<{}> {}",
-                    r.time,
-                    r.chat,
-                    named(r.id.as_deref()),
-                    r.sender,
-                    r.text
-                ))
-            })
+            .map(|r| line_at(&r.time, &r.chat, r.id.as_deref(), &r.sender, &r.text))
             .collect();
         if lines.is_empty() {
             "(nothing yet)".into()
@@ -285,6 +295,12 @@ mod tests {
         assert_eq!(r.said("$2"), Some(("@bob:s".into(), "again".into())));
         assert_eq!(r.said.len(), RECORDED);
         assert_eq!(r.said_order.len(), RECORDED);
+    }
+
+    #[test]
+    fn a_line_in_a_thread() {
+        assert_eq!(in_thread(None, "hi"), "hi");
+        assert_eq!(in_thread(Some("$abcdefghijk"), "hi"), "↳$abcdefgh hi");
     }
 
     #[test]

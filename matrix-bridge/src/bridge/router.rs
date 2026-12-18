@@ -9,6 +9,26 @@ use crate::config::{Config, bare};
 use crate::events::{Mentions, Message};
 use crate::format;
 
+/// How many threads are remembered: the newest so many seen.
+pub const THREADS: usize = 1000;
+
+/// What a message is in, or answers, as far as it concerns the account.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Related<'a> {
+    /// The thread it is in.
+    pub thread: Option<&'a str>,
+    /// The thread's first message is the account's own.
+    pub root_mine: bool,
+    /// What it answers is the account's own.
+    pub reply_mine: bool,
+}
+
+/// A thread: whether the account is in it, and its latest message.
+struct Thread {
+    joined: bool,
+    latest: String,
+}
+
 /// What becomes of a message.
 #[derive(Debug, PartialEq, Clone)]
 pub enum Route {
@@ -29,6 +49,10 @@ pub struct Router {
     bot_mentions: HashMap<String, VecDeque<Instant>>,
     /// peer -> the direct room they last wrote in
     last_dm: HashMap<String, String>,
+    /// root -> the thread, of the newest so many seen.
+    threads: HashMap<String, Thread>,
+    /// Their roots, the oldest first.
+    thread_order: VecDeque<String>,
 }
 
 impl Router {
@@ -38,7 +62,53 @@ impl Router {
             engaged_until: HashMap::new(),
             bot_mentions: HashMap::new(),
             last_dm: HashMap::new(),
+            threads: HashMap::new(),
+            thread_order: VecDeque::new(),
         }
+    }
+
+    fn thread_mut(&mut self, root: &str) -> &mut Thread {
+        if !self.threads.contains_key(root) {
+            self.thread_order.push_back(root.to_string());
+            if self.thread_order.len() > THREADS
+                && let Some(old) = self.thread_order.pop_front()
+            {
+                self.threads.remove(&old);
+            }
+        }
+        self.threads.entry(root.to_string()).or_insert(Thread {
+            joined: false,
+            latest: root.to_string(),
+        })
+    }
+
+    /// The message `id` is the latest in the thread of `root`.
+    pub fn in_thread(&mut self, root: &str, id: &str) {
+        self.thread_mut(root).latest = id.to_string();
+    }
+
+    /// The account is in the thread of `root` from now: what is said in it
+    /// is pushed to it.
+    pub fn join_thread(&mut self, root: &str) {
+        self.thread_mut(root).joined = true;
+    }
+
+    /// Whether `id` is known as the root of a thread.
+    pub fn is_root(&self, id: &str) -> bool {
+        self.threads.contains_key(id)
+    }
+
+    /// Whether the account is in the thread of `root`.
+    pub fn joined(&self, root: &str) -> bool {
+        self.threads.get(root).is_some_and(|t| t.joined)
+    }
+
+    /// The latest message the bridge has seen in the thread of `root`, or
+    /// the root.
+    pub fn latest(&self, root: &str) -> String {
+        self.threads
+            .get(root)
+            .map_or_else(|| root.to_string(), |t| t.latest.clone())
     }
 
     /// Addressed by name, not just an @room/@here broadcast. An explicit
@@ -85,6 +155,7 @@ impl Router {
     /// With a role that names its bots, those are pushed without a limit, and
     /// what any other bot addresses to the account goes to the digest. What
     /// addresses nobody goes to the digest.
+    #[cfg(test)]
     pub fn route(
         &mut self,
         me: &str,
@@ -93,7 +164,50 @@ impl Router {
         direct: bool,
         msg: &Message,
     ) -> Route {
+        self.route_related(me, room_id, sender, direct, msg, Related::default())
+    }
+
+    /// What becomes of a message of somebody else that may be in a thread,
+    /// or answer one of the account's own.
+    ///
+    /// A thread is a conversation of those in it: whoever started it, wrote
+    /// in it, or was named in it (from then on). What is said in one the
+    /// account is in is pushed as kind "thread"; in one it isn't, it is for
+    /// the digest, even where a conversation is going on in the room. Nothing
+    /// said in a thread starts or keeps up a conversation in the room. A
+    /// reply to one of the account's own messages outside a thread is pushed
+    /// as kind "reply", and is part of a conversation as a mention is.
+    pub fn route_related(
+        &mut self,
+        me: &str,
+        room_id: &str,
+        sender: &str,
+        direct: bool,
+        msg: &Message,
+        related: Related,
+    ) -> Route {
         let human = self.cfg.is_human(sender);
+        if let Some(root) = related.thread {
+            let mentions = msg.mentions();
+            let named = self.named_me(me, msg, &mentions);
+            if named || related.root_mine {
+                self.join_thread(root);
+            }
+            let (kind, wants_reply) = if direct {
+                self.last_dm.insert(sender.to_string(), room_id.to_string());
+                ("direct", human)
+            } else if self.mentions_me(me, msg, &mentions, human) {
+                ("mention", human && named)
+            } else if self.joined(root) || related.reply_mine {
+                ("thread", human)
+            } else {
+                return Route::Digest;
+            };
+            if !human && !self.bot_heard(sender) {
+                return Route::Digest;
+            }
+            return Route::Push { kind, wants_reply };
+        }
         let (kind, wants_reply) = if direct {
             self.last_dm.insert(sender.to_string(), room_id.to_string());
             ("direct", human)
@@ -102,6 +216,8 @@ impl Router {
             if self.mentions_me(me, msg, &mentions, human) {
                 // The "busy" note is not for broadcasts or bots.
                 ("mention", human && self.named_me(me, msg, &mentions))
+            } else if related.reply_mine {
+                ("reply", human)
             } else if self.engaged(room_id) {
                 ("conversation", false)
             } else {
@@ -112,7 +228,7 @@ impl Router {
             return Route::Digest;
         }
         // Being addressed starts a conversation, and a human keeps one going.
-        if kind == "mention" || (kind == "conversation" && human) {
+        if kind == "mention" || kind == "reply" || (kind == "conversation" && human) {
             self.engage(room_id);
         }
         Route::Push { kind, wants_reply }
@@ -471,6 +587,159 @@ pub(super) mod tests {
                 Route::Digest
             );
         }
+    }
+
+    fn related(thread: Option<&str>, root_mine: bool, reply_mine: bool) -> Related<'_> {
+        Related {
+            thread,
+            root_mine,
+            reply_mine,
+        }
+    }
+
+    #[test]
+    fn threads() {
+        let mut b = router(&[]);
+        let thread = |root| related(Some(root), false, false);
+        // In a thread it isn't in: for the digest, even in a conversation.
+        b.engage("!a");
+        assert_eq!(
+            b.route_related(ME, "!a", "@ann:s", false, &said("hi"), thread("$t")),
+            Route::Digest
+        );
+        // One it started: pushed, waiting on an answer from a human, and it
+        // is in it from then on.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("hi"),
+                related(Some("$mine"), true, false)
+            ),
+            push("thread", true)
+        );
+        assert!(b.joined("$mine"));
+        assert_eq!(
+            b.route_related(ME, "!b", "@ann:s", false, &said("more"), thread("$mine")),
+            push("thread", true)
+        );
+        // Nothing said in a thread is a conversation in the room.
+        assert!(!b.engaged("!b"));
+        // Named in one: a mention, and in the thread from then on.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("@me look"),
+                thread("$named")
+            ),
+            push("mention", true)
+        );
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("and this"),
+                thread("$named")
+            ),
+            push("thread", true)
+        );
+        assert!(!b.engaged("!b"));
+        // @room in a thread is heard, but doesn't put it in the thread.
+        assert_eq!(
+            b.route_related(ME, "!b", "@ann:s", false, &said("@room hi"), thread("$all")),
+            push("mention", false)
+        );
+        assert!(!b.joined("$all"));
+        // An answer to its own message in somebody else's thread is heard.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("re"),
+                related(Some("$x"), false, true)
+            ),
+            push("thread", true)
+        );
+        assert!(!b.joined("$x"));
+        // The latest of a thread.
+        assert_eq!(b.latest("$t"), "$t");
+        b.in_thread("$t", "$t2");
+        assert_eq!(b.latest("$t"), "$t2");
+        // A bot's in a thread it is in count as its other messages do.
+        b.join_thread("$bots");
+        for _ in 0..2 {
+            assert_eq!(
+                b.route_related(ME, "!b", "@bot:s", false, &said("x"), thread("$bots")),
+                push("thread", false)
+            );
+        }
+        assert_eq!(
+            b.route_related(ME, "!b", "@bot:s", false, &said("x"), thread("$bots")),
+            Route::Digest
+        );
+    }
+
+    #[test]
+    fn replies() {
+        let mut b = router(&[]);
+        // A reply to its own message: heard, and a conversation from then on.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!a",
+                "@ann:s",
+                false,
+                &said("re"),
+                related(None, false, true)
+            ),
+            push("reply", true)
+        );
+        assert!(b.engaged("!a"));
+        // To somebody else's, where nothing is going on: for the digest.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("re"),
+                related(None, false, false)
+            ),
+            Route::Digest
+        );
+        // Being named in it is a mention all the same.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("@me re"),
+                related(None, false, true)
+            ),
+            push("mention", true)
+        );
+    }
+
+    #[test]
+    fn only_so_many_threads() {
+        let mut b = router(&[]);
+        b.join_thread("$first");
+        for n in 0..THREADS {
+            b.in_thread(&format!("${n}"), "$x");
+        }
+        assert!(!b.joined("$first"));
+        assert_eq!(b.threads.len(), THREADS);
+        assert_eq!(b.thread_order.len(), THREADS);
     }
 
     #[test]

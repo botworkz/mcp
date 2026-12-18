@@ -81,6 +81,10 @@ pub struct State {
     pub event_wait: f64,
     /// (room, type, content) of every event the bridge posted.
     pub posted: Vec<(String, String, Value)>,
+    /// (root, limit) of every thread whose replies were asked for.
+    pub threads_asked: Vec<(String, usize)>,
+    /// Seconds a thread's replies take to be answered.
+    pub thread_wait: f64,
 }
 
 struct Shared {
@@ -365,6 +369,30 @@ fn handle(shared: &Shared, r: &Request) -> Reply {
                 page.push('}');
                 return Reply::bytes(200, page.into_bytes());
             }
+            if path.contains("/relations/") && path.ends_with("/m.thread") {
+                // A thread's replies in the room's history, the newest first.
+                let root = decode(path.rsplit('/').nth(1).unwrap());
+                let limit: usize = r.query("limit").map_or(5, |l| l.parse().unwrap());
+                let wait = {
+                    let mut st = lock();
+                    st.threads_asked.push((root.clone(), limit));
+                    st.thread_wait
+                };
+                sleep(wait);
+                let st = lock();
+                let chunk: Vec<Value> = st
+                    .room
+                    .iter()
+                    .rev()
+                    .filter_map(|e| serde_json::from_str::<Value>(e).ok())
+                    .filter(|e| {
+                        let relates = &e["content"]["m.relates_to"];
+                        relates["rel_type"] == "m.thread" && relates["event_id"] == root.as_str()
+                    })
+                    .take(limit)
+                    .collect();
+                return Reply::json(200, &json!({"chunk": chunk}));
+            }
             if path.contains("/event/") {
                 // An event of the room's history, by its id.
                 let id = decode(path.rsplit('/').next().unwrap());
@@ -477,6 +505,19 @@ pub fn said_with(body: &str, sender: &str, ts: Option<Value>, more: Value) -> Va
         "origin_server_ts": ts.unwrap_or(json!(now_ms())),
         "content": content,
     })
+}
+
+/// A message of `sender` in the thread of `root`, its fallback answering
+/// `latest`.
+pub fn in_thread(body: &str, sender: &str, root: &str, latest: &str) -> Value {
+    said_with(
+        body,
+        sender,
+        None,
+        json!({"m.relates_to": {"rel_type": "m.thread", "event_id": root,
+                                "is_falling_back": true,
+                                "m.in_reply_to": {"event_id": latest}}}),
+    )
 }
 
 /// A reaction of `sender` with `key` to the event `to`, now.

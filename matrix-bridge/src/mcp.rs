@@ -39,7 +39,12 @@ fn tools(cfg: &Config) -> Value {
                                             Markdown code blocks and `code` render."),
          "inputSchema": {"type": "object", "properties": {
              "chat_id": param("reply", "chat_id", "string", Some("From the event")),
-             "text": param("reply", "text", "string", None)}, "required": ["chat_id", "text"]}},
+             "text": param("reply", "text", "string", None),
+             "thread": param("reply", "thread", "string",
+                             Some("Post in this thread: its thread_root, or a message's id to start one on it")),
+             "reply_to": param("reply", "reply_to", "string",
+                               Some("Answer this message (its message_id, or the $… a line shows)"))},
+             "required": ["chat_id", "text"]}},
         {"name": "post_image",
          "description": described("post_image", "Post an image (PNG, JPEG, GIF, WebP, SVG) or other file \
                                                  to a room or to a person directly."),
@@ -61,7 +66,9 @@ fn tools(cfg: &Config) -> Value {
                                                    for one chat. Also clears the pending digest."),
          "inputSchema": {"type": "object", "properties": {
              "chat_id": param("room_history", "chat_id", "string", None),
-             "limit": param("room_history", "limit", "integer", None)}}},
+             "limit": param("room_history", "limit", "integer", None),
+             "thread": param("room_history", "thread", "string",
+                             Some("Instead, this whole thread: its thread_root, or the $… a line shows"))}}},
         {"name": "rooms",
          "description": described("rooms", "The rooms and direct chats you're in."),
          "inputSchema": {"type": "object", "properties": {}}},

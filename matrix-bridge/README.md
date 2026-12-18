@@ -8,7 +8,8 @@ of an MCP client that takes channel pushes. Its binary is `matrix-bridge`.
 - pushes what is said in the account's rooms into the session, as
   notifications on the client's channel (`bridge.channel` in the config,
   sent as `notifications/<channel>`): `mention`, `direct`, `conversation`,
-  `reaction`, `invite`, and a `digest` of the rest every so often. With no
+  `reaction`, `thread`, `reply`, `invite`, and a `digest` of the rest every
+  so often. With no
   channel set, nothing is pushed and only the tools answer;
 - gives the session the tools `reply`, `post_image`, `react`,
   `room_history` and `rooms`;
@@ -41,6 +42,30 @@ has the same short form; the whole id is always taken. `react` (`chat_id`,
 letters. Where it can react is where `reply` can post, and the message must
 be of that chat if the bridge knows it. The session's own reaction is in
 `room_history` and is not delivered back to it.
+
+A thread is a conversation of those in it. The account is in a thread when
+it posted its first message or posted in it, or from when it is named in it
+(an @mention; not @room). What is said in a thread it is in is pushed as a
+`thread`, with the thread's first message in `thread_root` and whose it is
+and the start of it in `thread_of`; what is said in a thread it isn't in
+goes to the digest, even where a conversation is going on in the room, and
+nothing said in a thread starts or keeps up one in the room. The first time
+it is named in a thread, the mention ends with what was said in it before:
+its first message and its last `bridge.thread_context` replies (5;
+`MATRIX_BRIDGE_THREAD_CONTEXT`), a line each, fetched from the homeserver
+within a few seconds or left out. Lines of a digest or `room_history` of a
+message in a thread show the thread after the sender: `<@ann> ↳$Kx3fQ9aB
+hi`. A reply (`m.in_reply_to`) outside a thread to one of the account's own
+messages is pushed as a `reply`, with that message in `in_reply_to` and
+`in_reply_to_of`, and is part of a conversation as a mention is.
+
+`reply` takes `thread` (a thread's first message, or any message to start
+one on it) to post in a thread, answering its latest message as a fallback
+for clients that know no threads, or `reply_to` to answer a message; both
+are named as `react`'s message is. A post in a thread doesn't start a
+conversation in the room, and the "busy" note for a message in a thread is
+posted in it. `room_history` with `thread` gives that thread instead: its
+first message and its newest replies, from the homeserver.
 
 `matrix-bridge log` keeps its place likewise, so the log has what was said
 while it was off.
