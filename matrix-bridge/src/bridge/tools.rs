@@ -1,4 +1,4 @@
-//! The session's tools: `reply`, `post_image`, `room_history` and `rooms`.
+//! The session's tools: `reply`, `post_image`, `react`, `room_history` and `rooms`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +11,42 @@ use crate::config::expand;
 use crate::error::Error;
 use crate::events::truthy;
 use crate::matrix::Client;
+
+/// The most letters a reaction the session sends has.
+const MAX_KEY: usize = 32;
+
+/// The id of a message the session names, as it gave it: `$` and some
+/// letters, with no space in them.
+fn message_id(value: Option<&Value>) -> Result<String, Error> {
+    let id = text_of(value).trim().to_string();
+    if !id.starts_with('$')
+        || id.len() < 2
+        || id.len() > crate::events::MAX_EVENT_ID
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::Other(
+            "message_id is not the id of a message (an event's message_id, \
+             or the $… a line shows)"
+                .into(),
+        ));
+    }
+    Ok(id)
+}
+
+/// The reaction the session sends: some text (mostly an emoji), on one line
+/// and not long.
+fn reaction_key(value: Option<&Value>) -> Result<String, Error> {
+    let key = text_of(value).trim().to_string();
+    if key.is_empty() {
+        return Err(Error::Other("no emoji".into()));
+    }
+    if key.chars().count() > MAX_KEY || key.chars().any(char::is_control) {
+        return Err(Error::Other(format!(
+            "the emoji is not one: at most {MAX_KEY} letters, on one line"
+        )));
+    }
+    Ok(key)
+}
 
 /// A tool's argument as text.
 fn text_of(value: Option<&Value>) -> String {
@@ -118,8 +154,8 @@ impl Bridge {
                 self.before_send(&room);
                 let text = text_of(args.get("text"));
                 let client = self.client()?;
-                client.send_text(&self.cfg, &room, &text, &[]).await?;
-                self.record(&room, &client.me, &text, None);
+                let id = client.send_text(&self.cfg, &room, &text, &[]).await?;
+                self.record_mine(&room, &client.me, &text, &id);
                 Ok(format!("sent to {}", self.room_name(&room)))
             }
             "post_image" => {
@@ -131,15 +167,42 @@ impl Bridge {
                 };
                 self.before_send(&room);
                 let client = self.client()?;
-                client
+                let id = client
                     .send_image(&room, &path, &text_of(args.get("caption")))
                     .await?;
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.record(&room, &client.me, &format!("[image {name}]"), None);
+                self.record_mine(&room, &client.me, &format!("[image {name}]"), &id);
                 Ok(format!("posted {name} to {}", self.room_name(&room)))
+            }
+            "react" => {
+                let id = message_id(args.get("message_id"))?;
+                let key = reaction_key(args.get("emoji"))?;
+                self.wait_ready().await?;
+                let room = self.target_room(&chat_id()).await?;
+                let (id, known_room) = self.st().record.resolve(&id).map_err(Error::Other)?;
+                if known_room.is_some_and(|r| r != room) {
+                    return Err(Error::Other(format!(
+                        "{id} is not in {}",
+                        self.room_name(&room)
+                    )));
+                }
+                // An answer to whoever waits, but no post that starts a
+                // conversation.
+                self.st().ack.answered();
+                let client = self.client()?;
+                let sent = client.react(&room, &id, &key).await?;
+                let (to, quote) = self.st().record.said(&id).unzip();
+                let to = to.filter(|t| !t.is_empty());
+                let text = crate::format::reacted(
+                    &key,
+                    to.as_deref().map(crate::config::bare),
+                    quote.as_deref(),
+                );
+                self.record_mine(&room, &client.me, &text, &sent);
+                Ok(format!("reacted {key} in {}", self.room_name(&room)))
             }
             "room_history" => {
                 let limit = history_limit(args.get("limit"))?;
@@ -191,6 +254,39 @@ mod tests {
         assert_eq!(history_limit(Some(&json!(1e9))).unwrap(), HISTORY);
         assert!(history_limit(Some(&json!("x"))).is_err());
         assert!(history_limit(Some(&json!([1]))).is_err());
+    }
+
+    #[test]
+    fn what_a_reaction_is_sent_with() {
+        assert_eq!(message_id(Some(&json!(" $abc "))).unwrap(), "$abc");
+        assert_eq!(
+            message_id(Some(&json!("$a:s.example"))).unwrap(),
+            "$a:s.example"
+        );
+        for wrong in [
+            json!(null),
+            json!(""),
+            json!("$"),
+            json!("abc"),
+            json!("$a b"),
+            json!("$a\nb"),
+            json!(format!("${}", "a".repeat(300))),
+            json!(5),
+        ] {
+            assert!(message_id(Some(&wrong)).is_err(), "{wrong}");
+        }
+        assert!(message_id(None).is_err());
+        assert_eq!(reaction_key(Some(&json!(" 👍 "))).unwrap(), "👍");
+        assert_eq!(reaction_key(Some(&json!("👨‍👩‍👧‍👦"))).unwrap(), "👨‍👩‍👧‍👦");
+        for wrong in [
+            json!(null),
+            json!(""),
+            json!("  "),
+            json!("a\nb"),
+            json!("x".repeat(MAX_KEY + 1)),
+        ] {
+            assert!(reaction_key(Some(&wrong)).is_err(), "{wrong}");
+        }
     }
 
     #[tokio::test]

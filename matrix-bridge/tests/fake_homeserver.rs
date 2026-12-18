@@ -512,7 +512,7 @@ fn newline() {
     let content = got["content"].as_str().unwrap().to_string();
     assert!(!content.contains('\n') && !content.contains('\r'), "{got}");
     let re = fancy_regex::Regex::new(&format!(
-        r"^\[\d\d:\d\d\] #main <@bot> build is green ⏎ \[20:16\] #main <@ann> {SLOT}: push the branch now ⏎ and more\z"
+        r"^\[\d\d:\d\d\] #main \$e\d+ <@bot> build is green ⏎ \[20:16\] #main <@ann> {SLOT}: push the branch now ⏎ and more\z"
     ))
     .unwrap();
     assert!(re.is_match(&content).unwrap(), "{got}");
@@ -1354,4 +1354,431 @@ fn skipped_fails() {
     case.bridge
         .expect_within("passed over, after that", "mention", 30.0);
     case.started_once();
+}
+
+/// The digests pushed within `wait` seconds, until one has `text`: that one.
+fn digest_with(bridge: &Bridge, text: &str, wait: f64) -> String {
+    let deadline = Instant::now() + common::secs(wait);
+    loop {
+        let left = (deadline - Instant::now()).as_secs_f64();
+        let got = bridge
+            .next(left.max(0.1))
+            .unwrap_or_else(|| panic!("no digest with {text:?}"));
+        assert_eq!(got["meta"]["kind"], "digest", "{got}");
+        let content = got["content"].as_str().unwrap();
+        if content.contains(text) {
+            return content.to_string();
+        }
+    }
+}
+
+#[test]
+fn reactions() {
+    // a human's reaction to the session's own message is pushed, with the start of it
+    let mut case = Case::new("reactions");
+    case.start();
+    assert_eq!(
+        case.bridge.tool(
+            "reply",
+            json!({"chat_id": "#main", "text": "shall I push it?\nIt is ready."})
+        ),
+        "sent to #main"
+    );
+    // Known from the reply: nothing is fetched.
+    let reaction = reacted(ANN, "$sent1", "👍");
+    case.fake.say(&[ev(reaction.clone())]);
+    let got = case.bridge.expect_within(
+        "ann reacted 👍 to tester: \"shall I push it? It is ready.\"",
+        "reaction",
+        15.0,
+    );
+    assert_eq!(
+        got["meta"],
+        json!({"sender": "ann", "human": "yes", "chat_id": "#main",
+               "message_id": reaction["event_id"], "reacted_to": SLOT,
+               "reacted_to_id": "$sent1", "kind": "reaction"}),
+        "{got}"
+    );
+    // One of its own that only the room's history has is fetched.
+    let mine = said_with("posted from a shell", ME, None, json!({}));
+    case.fake.in_room(&mine);
+    let id = mine["event_id"].as_str().unwrap();
+    case.fake.say(&[ev(reacted(ANN, id, "🚀"))]);
+    case.bridge.expect_within(
+        "ann reacted 🚀 to tester: \"posted from a shell\"",
+        "reaction",
+        15.0,
+    );
+    assert_eq!(case.fake.st().fetched, [id]);
+    // One of its own that came in a sync is not delivered, but is known.
+    let mine = said_with("said in a sync", ME, None, json!({}));
+    let id = mine["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(mine)]);
+    case.fake.say(&[ev(reacted(ANN, &id, "✅"))]);
+    case.bridge.expect_within(
+        "ann reacted ✅ to tester: \"said in a sync\"",
+        "reaction",
+        15.0,
+    );
+    assert_eq!(case.fake.st().fetched.len(), 1);
+    // The session's own reactions are not delivered to it.
+    case.fake.say(&[ev(reacted(ME, &id, "👀"))]);
+    // One to an event that can't be had is delivered without the quote: the
+    // reply started a conversation in the room, of which it is a part.
+    case.fake.say(&[ev(reacted(ANN, "$nowhere", "❓"))]);
+    let got = case
+        .bridge
+        .expect_within("ann reacted ❓ to a message", "reaction", 15.0);
+    assert!(got["meta"].get("reacted_to").is_none(), "{got}");
+    assert!(
+        case.log().contains("can't fetch $nowhere"),
+        "{}",
+        case.log()
+    );
+    case.bridge.nothing(2.0);
+    // They are in the room's history.
+    let history = case.bridge.tool("room_history", json!({"limit": 5}));
+    // Each with the id it can be named by.
+    let id = fancy_regex::Regex::new(r"^#main \$\w+ ").unwrap();
+    let lines: Vec<String> = history
+        .lines()
+        .map(|l| {
+            let line = l.split_once("] ").unwrap().1;
+            assert!(id.is_match(line).unwrap(), "{line}");
+            id.replace(line, "#main ").into_owned()
+        })
+        .collect();
+    assert!(
+        history.contains("#main $sent1 <@tester> shall I"),
+        "{history}"
+    );
+    assert_eq!(
+        lines,
+        [
+            "#main <@tester> shall I push it? ⏎ It is ready.",
+            "#main <@ann> reacted 👍 to tester: \"shall I push it? It is ready.\"",
+            "#main <@ann> reacted 🚀 to tester: \"posted from a shell\"",
+            "#main <@ann> reacted ✅ to tester: \"said in a sync\"",
+            "#main <@ann> reacted ❓ to a message",
+        ],
+        "{history}"
+    );
+}
+
+#[test]
+fn reactions_slow_server() {
+    // a reaction whose quote the server is slow to give holds up what comes
+    // after it in the sync for a few seconds at most
+    let mut case = Case::new("reactions_slow_server");
+    case.start();
+    case.fake.st().event_wait = 30.0;
+    let begun = std::time::Instant::now();
+    case.fake.say(&[
+        ev(reacted(ANN, "$slow", "👍")),
+        ev(mention("after the reaction")),
+    ]);
+    case.bridge
+        .expect_within("after the reaction", "mention", 15.0);
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(12),
+        "held up for {:?}",
+        begun.elapsed()
+    );
+    assert_eq!(case.fake.st().fetched, ["$slow"]);
+}
+
+#[test]
+fn reactions_digest() {
+    // a reaction to somebody else's message goes to the digest, as other chatter does
+    let mut case = Case::with(
+        "reactions_digest",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
+    case.start();
+    let theirs = said_with("build is green", BOT, None, json!({}));
+    let id = theirs["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(theirs)]);
+    let reaction = reacted(ANN, &id, "🎉");
+    case.fake.say(&[ev(reaction.clone())]);
+    let digest = digest_with(&case.bridge, "reacted", 15.0);
+    assert!(
+        digest.ends_with(&format!(
+            "#main {} <@ann> reacted 🎉 to bot: \"build is green\"",
+            reaction["event_id"].as_str().unwrap()
+        )),
+        "{digest}"
+    );
+    // A bot's reaction to it as well, and one to what can't be had.
+    case.fake.say(&[
+        ev(reacted(BOT, &id, "🤖")),
+        ev(reacted(ANN, "$nowhere", "❓")),
+    ]);
+    let digest = digest_with(&case.bridge, "❓", 15.0);
+    assert!(
+        digest.contains("<@ann> reacted ❓ to a message"),
+        "{digest}"
+    );
+    case.bridge.nothing(2.0);
+    let history = case.bridge.tool("room_history", json!({"limit": 3}));
+    assert!(
+        history.contains("<@ann> reacted 🎉 to bot: \"build is green\"")
+            && history.contains("<@bot> reacted 🤖")
+            && history.contains("<@ann> reacted ❓ to a message"),
+        "{history}"
+    );
+}
+
+#[test]
+fn reactions_malformed() {
+    // a reaction that isn't made as it should be costs only itself; one taken back is nothing
+    let mut case = Case::new("reactions_malformed");
+    case.start();
+    case.bridge
+        .tool("reply", json!({"chat_id": "#main", "text": "shall I?"}));
+    let relates = |relates: Value| reaction_with(ANN, json!({"m.relates_to": relates}));
+    let first = reacted(ANN, "$sent1", "👍");
+    let first_id = first["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[
+        ev(reaction_with(ANN, json!("👍"))),
+        ev(reaction_with(ANN, json!({"key": "👍", "event_id": "$sent1"}))),
+        ev(relates(json!(null))),
+        ev(relates(json!("$sent1"))),
+        ev(relates(json!({"event_id": "$sent1", "key": "👍"}))),
+        ev(relates(
+            json!({"rel_type": "m.reference", "event_id": "$sent1", "key": "👍"}),
+        )),
+        ev(relates(json!({"rel_type": "m.annotation", "key": "👍"}))),
+        ev(relates(
+            json!({"rel_type": "m.annotation", "event_id": 5, "key": "👍"}),
+        )),
+        ev(relates(
+            json!({"rel_type": "m.annotation", "event_id": "$".repeat(300), "key": "👍"}),
+        )),
+        ev(relates(json!({"rel_type": "m.annotation", "event_id": "$sent1"}))),
+        ev(relates(
+            json!({"rel_type": "m.annotation", "event_id": "$sent1", "key": 5}),
+        )),
+        ev(relates(
+            json!({"rel_type": "m.annotation", "event_id": "$sent1", "key": {"a": 1}}),
+        )),
+        ev(relates(
+            json!({"rel_type": "m.annotation", "event_id": "$sent1", "key": "\n "}),
+        )),
+        // No sender: it is nobody's, and not the session's own.
+        ev(json!({"type": "m.reaction", "event_id": "$nosender",
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$x", "key": 5}}})),
+        // Taken back: what is left of one, and the redaction itself.
+        ev(reaction_with(ANN, json!({}))),
+        ev(first),
+        ev(json!({"type": "m.room.redaction", "event_id": "$redaction", "sender": ANN,
+                  "redacts": first_id, "content": {"redacts": first_id}})),
+    ]);
+    // Only the one that is as it should be is delivered.
+    case.bridge
+        .expect_within("ann reacted 👍 to tester: \"shall I?\"", "reaction", 15.0);
+    // A key that is very long is cut.
+    let key = format!("{}\nmore", "k".repeat(100_000));
+    case.fake.say(&[ev(reacted(ANN, "$sent1", &key))]);
+    let got = case.bridge.expect_within(
+        &format!("ann reacted {}… to tester: \"shall I?\"", "k".repeat(16)),
+        "reaction",
+        15.0,
+    );
+    assert!(got["content"].as_str().unwrap().len() < 200, "{got}");
+    case.fake.say(&[ev(mention("after the odd reactions"))]);
+    case.bridge
+        .expect_within("after the odd reactions", "mention", 15.0);
+    case.bridge.nothing(2.0);
+    let log = case.log();
+    assert!(
+        log.matches("skipped $r").count() == 13 && !log.contains("panicked"),
+        "{log}"
+    );
+    case.bridge.ping();
+}
+
+#[test]
+fn skipped_reaction() {
+    // a reaction that a sync passes over is found in the room's history, as a message is
+    let mut case = Case::new("skipped_reaction");
+    case.start();
+    let question = mention("the one before");
+    let id = question["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(question)]);
+    case.bridge.expect_within("the one before", "mention", 15.0);
+    sleep(2.0);
+    let asked = case.fake.st().history_asked;
+    case.fake.skip(&[reacted(ANN, &id, "👍")]);
+    let deadline = Instant::now() + common::secs(15.0);
+    while case.fake.st().history_asked == asked {
+        assert!(
+            Instant::now() < deadline,
+            "it doesn't read the room's history"
+        );
+        sleep(0.05);
+    }
+    case.fake.say(&[ev(mention("the one after"))]);
+    recovered(&case.bridge, 1);
+    let got = case.bridge.expect_within(
+        &format!("ann reacted 👍 to ann: \"@{SLOT} the one before\""),
+        "reaction",
+        15.0,
+    );
+    assert!(hhmm(got["meta"]["sent"].as_str().unwrap_or("")), "{got}");
+    case.bridge.expect_within("the one after", "mention", 15.0);
+    case.bridge.nothing(4.0);
+}
+
+/// A message of `sender` with an event id as long as a homeserver's are.
+fn with_long_id(body: &str, sender: &str, id: &str) -> Value {
+    let mut event = said_with(body, sender, None, json!({}));
+    event["event_id"] = json!(id);
+    event
+}
+
+#[test]
+fn message_ids() {
+    // what is pushed says which message it is; a line shows a short form of it
+    let mut case = Case::with(
+        "message_ids",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
+    case.start();
+    // In the digest and the history, by the short form of a long id.
+    const LONG: &str = "$Kx3fQ9aBzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    case.fake
+        .say(&[ev(with_long_id("said to nobody", BOT, LONG))]);
+    let digest = digest_with(&case.bridge, "said to nobody", 15.0);
+    assert!(
+        digest.ends_with("#main $Kx3fQ9aB <@bot> said to nobody"),
+        "{digest}"
+    );
+    let history = case.bridge.tool("room_history", json!({"limit": 1}));
+    assert!(
+        history.ends_with("#main $Kx3fQ9aB <@bot> said to nobody"),
+        "{history}"
+    );
+    // The short form is taken back to the whole id.
+    assert_eq!(
+        case.bridge.tool(
+            "react",
+            json!({"chat_id": "#main", "message_id": "$Kx3fQ9aB", "emoji": "👀"})
+        ),
+        "reacted 👀 in #main"
+    );
+    let (room, kind, content) = case.fake.st().posted.last().unwrap().clone();
+    assert_eq!((room.as_str(), kind.as_str()), (ROOM, "m.reaction"));
+    assert_eq!(content["m.relates_to"]["event_id"], LONG, "{content}");
+    // Two that share a short form: the whole id is asked for.
+    case.fake.say(&[ev(with_long_id(
+        "another one",
+        BOT,
+        "$Kx3fQ9aByyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    ))]);
+    digest_with(&case.bridge, "another one", 15.0);
+    let answer = case.bridge.tool_err(
+        "react",
+        json!({"chat_id": "#main", "message_id": "$Kx3fQ9aB", "emoji": "👀"}),
+    );
+    assert!(answer.contains("more than one"), "{answer}");
+    assert_eq!(
+        case.bridge.tool(
+            "react",
+            json!({"chat_id": "#main", "message_id": LONG, "emoji": "✅"})
+        ),
+        "reacted ✅ in #main"
+    );
+    // What is pushed has the whole id.
+    let question = mention("which one?");
+    case.fake.say(&[ev(question.clone())]);
+    let got = case.bridge.expect_within("which one?", "mention", 15.0);
+    assert_eq!(got["meta"]["message_id"], question["event_id"], "{got}");
+}
+
+#[test]
+fn react() {
+    // the session reacts to a message: the right reaction to the right event, in the right room
+    let mut case = Case::new("react");
+    case.start();
+    let question = mention("shall I?");
+    let id = question["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(question)]);
+    case.bridge.expect_within("shall I?", "mention", 15.0);
+    assert_eq!(
+        case.bridge.tool(
+            "react",
+            json!({"chat_id": "#main", "message_id": id, "emoji": " 👍 "})
+        ),
+        "reacted 👍 in #main"
+    );
+    let posted = case.fake.st().posted.clone();
+    assert_eq!(
+        posted,
+        [(
+            ROOM.to_string(),
+            "m.reaction".to_string(),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": id, "key": "👍"}})
+        )]
+    );
+    // Its echo is not delivered.
+    let mut echo = reacted(ME, &id, "👍");
+    echo["event_id"] = json!("$posted1");
+    case.fake.say(&[ev(echo)]);
+    case.bridge.nothing(3.0);
+    // It is in the history, with the id the server gave it.
+    let history = case.bridge.tool("room_history", json!({"limit": 1}));
+    assert!(
+        history.ends_with(&format!(
+            "#main $posted1 <@tester> reacted 👍 to ann: \"@{SLOT} shall I?\""
+        )),
+        "{history}"
+    );
+    // What isn't right is said, and nothing is posted.
+    for (args, said) in [
+        (json!({"chat_id": "#main", "emoji": "👍"}), "message_id"),
+        (
+            json!({"chat_id": "#main", "message_id": "nope", "emoji": "👍"}),
+            "message_id",
+        ),
+        (
+            json!({"chat_id": "#main", "message_id": "$a b", "emoji": "👍"}),
+            "message_id",
+        ),
+        (json!({"chat_id": "#main", "message_id": id}), "no emoji"),
+        (
+            json!({"chat_id": "#main", "message_id": id, "emoji": " "}),
+            "no emoji",
+        ),
+        (
+            json!({"chat_id": "#main", "message_id": id, "emoji": "x".repeat(33)}),
+            "at most",
+        ),
+        (
+            json!({"chat_id": "#main", "message_id": id, "emoji": "a\nb"}),
+            "at most",
+        ),
+        (
+            json!({"chat_id": "#main", "message_id": "$nothing", "emoji": "👍"}),
+            "no message known",
+        ),
+        (
+            json!({"chat_id": format!("!other:{SERVER}"), "message_id": id, "emoji": "👍"}),
+            "not in",
+        ),
+        (
+            json!({"chat_id": "bot", "message_id": id, "emoji": "👍"}),
+            "direct messages only go to",
+        ),
+    ] {
+        let answer = case.bridge.tool_err("react", args.clone());
+        assert!(answer.contains(said), "{args}: {answer}");
+    }
+    assert_eq!(case.fake.st().posted.len(), 1);
+    case.bridge.ping();
 }

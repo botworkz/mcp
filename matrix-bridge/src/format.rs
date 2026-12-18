@@ -294,6 +294,40 @@ pub fn broadcast(text: &str) -> bool {
     PATTERN.is_match(text).unwrap_or(false)
 }
 
+/// How much of a message a reaction to it quotes, in characters.
+pub const QUOTE: usize = 80;
+/// How much of a reaction's key is shown, in characters: mostly it is an
+/// emoji, but it can be any text.
+pub const KEY: usize = 16;
+
+/// The start of a text, on one line and with its runs of space as one: at
+/// most `max` characters, ending in "…" if it was cut. Empty if it has none.
+pub fn start_of(text: &str, max: usize) -> String {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let line = words.join(" ");
+    match line.char_indices().nth(max) {
+        None => line,
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+    }
+}
+
+/// What a reaction says, after the name of whoever reacted: with `key`, to a
+/// message of `to` (a name), of which `quote` is the start, as far as each
+/// is known.
+pub fn reacted(key: &str, to: Option<&str>, quote: Option<&str>) -> String {
+    let key = start_of(key, KEY);
+    let quote = quote.map(|q| start_of(q, QUOTE)).filter(|q| !q.is_empty());
+    match (to, quote) {
+        (Some(to), Some(quote)) => format!("reacted {key} to {to}: \"{quote}\""),
+        (None, Some(quote)) => format!("reacted {key} to: \"{quote}\""),
+        (Some(to), None) => format!("reacted {key} to a message of {to}"),
+        (None, None) => format!("reacted {key} to a message"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +431,47 @@ mod tests {
             html.starts_with("<strong>bold</strong><br>*.rs *.rs "),
             "{}",
             &html[..60]
+        );
+    }
+
+    #[test]
+    fn the_start_of_a_text() {
+        assert_eq!(start_of("short", 10), "short");
+        assert_eq!(start_of("exactly 10", 10), "exactly 10");
+        assert_eq!(start_of("one two three", 7), "one two…");
+        assert_eq!(
+            start_of("one\n\n  two\r\nthree\u{2028}four\x1c", 100),
+            "one two three four"
+        );
+        assert_eq!(start_of(" \n\t", 10), "");
+        // Cut between letters, not bytes.
+        assert_eq!(start_of("ééééé", 3), "ééé…");
+        assert_eq!(
+            start_of(&"👍".repeat(1000), KEY),
+            format!("{}…", "👍".repeat(KEY))
+        );
+    }
+
+    #[test]
+    fn what_a_reaction_says() {
+        assert_eq!(
+            reacted("👍", Some("me"), Some("shall I\npush it?")),
+            "reacted 👍 to me: \"shall I push it?\""
+        );
+        assert_eq!(
+            reacted("👍", Some("me"), None),
+            "reacted 👍 to a message of me"
+        );
+        assert_eq!(
+            reacted("👍", Some("me"), Some(" \n")),
+            "reacted 👍 to a message of me"
+        );
+        assert_eq!(reacted("👍", None, None), "reacted 👍 to a message");
+        assert_eq!(reacted("ok", None, Some("x")), "reacted ok to: \"x\"");
+        let long = reacted(&"k\n".repeat(500), Some("me"), Some(&"word ".repeat(500)));
+        assert!(
+            !long.contains('\n') && long.chars().count() < KEY + QUOTE + 30,
+            "{long}"
         );
     }
 }

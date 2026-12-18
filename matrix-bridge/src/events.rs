@@ -286,6 +286,52 @@ impl Message {
     }
 }
 
+/// The longest an event id is, in bytes (the spec's limit).
+pub const MAX_EVENT_ID: usize = 255;
+
+/// The content of an `m.reaction`: an annotation of another event.
+#[derive(Debug, PartialEq)]
+pub struct Reaction {
+    /// The event it is a reaction to.
+    pub event_id: String,
+    /// What it says: mostly an emoji, but it can be any text.
+    pub key: String,
+}
+
+impl Reaction {
+    /// Reads a reaction. One that doesn't say what it is to and with what
+    /// (`m.relates_to` with `rel_type` `m.annotation`, an `event_id` and a
+    /// `key`, both text) is an error. A redacted one, whose content is empty,
+    /// is `Ok(None)`: it was taken back, and is nothing.
+    pub fn read(content: &Value) -> Result<Option<Reaction>, String> {
+        let content = content.as_object().ok_or("its content is not an object")?;
+        if content.is_empty() {
+            return Ok(None);
+        }
+        let relates = content
+            .get("m.relates_to")
+            .and_then(Value::as_object)
+            .ok_or("it doesn't say what it relates to")?;
+        if relates.get("rel_type").and_then(Value::as_str) != Some("m.annotation") {
+            return Err("it is not an annotation".into());
+        }
+        let event_id = relates
+            .get("event_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= MAX_EVENT_ID)
+            .ok_or("it doesn't say which event it is a reaction to")?;
+        let key = relates
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|k| !k.trim().is_empty())
+            .ok_or("it doesn't say what the reaction is")?;
+        Ok(Some(Reaction {
+            event_id: event_id.to_string(),
+            key: key.to_string(),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +537,41 @@ mod tests {
                 .next_batch,
             "7"
         );
+    }
+
+    #[test]
+    fn a_reaction() {
+        let of = |content: Value| Reaction::read(&content);
+        assert_eq!(
+            of(
+                json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$1", "key": "👍"}})
+            ),
+            Ok(Some(Reaction {
+                event_id: "$1".into(),
+                key: "👍".into()
+            }))
+        );
+        // Taken back: what is left of it is nothing.
+        assert_eq!(of(json!({})), Ok(None));
+        let long_id = "$".repeat(MAX_EVENT_ID + 1);
+        for wrong in [
+            json!(5),
+            json!(null),
+            json!({"m.relates_to": 5}),
+            json!({"m.relates_to": {}}),
+            json!({"key": "👍", "event_id": "$1"}),
+            json!({"m.relates_to": {"rel_type": "m.reference", "event_id": "$1", "key": "👍"}}),
+            json!({"m.relates_to": {"event_id": "$1", "key": "👍"}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "key": "👍"}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": 5, "key": "👍"}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "", "key": "👍"}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": long_id, "key": "👍"}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$1"}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$1", "key": 5}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$1", "key": ["👍"]}}),
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$1", "key": " \n"}}),
+        ] {
+            assert!(of(wrong.clone()).is_err(), "{wrong}");
+        }
     }
 }

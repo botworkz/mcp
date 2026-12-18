@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::Bridge;
+use super::deliver::is_delivered;
 use super::out::{digest_meta, guarded, one_line, push, sent_at};
 use crate::error::{Error, log_err};
 use crate::events::{self, Event};
@@ -62,9 +63,9 @@ impl Bridge {
             .into_iter()
             .rev()
             .map(|event| {
-                // What should have been given: a message of somebody else that
-                // has not been taken back.
-                let due = event.is("m.room.message")
+                // What should have been given: a message or a reaction of
+                // somebody else that has not been taken back.
+                let due = is_delivered(&event)
                     && event.sender.as_deref() != Some(&client.me)
                     && event.content.as_object().is_some_and(|c| !c.is_empty());
                 (event, due)
@@ -133,7 +134,7 @@ impl Bridge {
             );
             push(&self.cfg, &text, digest_meta(Some(&name)))?;
             for event in &events {
-                let handled = guarded(self.on_message(client, &room_id, event, false, true)).await;
+                let handled = guarded(self.on_event(client, &room_id, event, false, true)).await;
                 if let Some(skipped) = delivered(handled)? {
                     log_err(format!("skipped {} in {name}: {skipped}", event.id()));
                 }

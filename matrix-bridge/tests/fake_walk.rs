@@ -102,9 +102,16 @@ fn first_start_and_bad_events() {
         content(&got).contains("are you there?") && got["meta"]["kind"] == "mention",
         "{got}"
     );
+    assert!(
+        got["meta"]["message_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with('$')),
+        "{got}"
+    );
     assert_eq!(
         got["meta"],
-        json!({"sender": f.walk.user, "human": "yes", "chat_id": f.walk.commons, "kind": "mention"})
+        json!({"sender": f.walk.user, "human": "yes", "chat_id": f.walk.commons,
+               "message_id": got["meta"]["message_id"], "kind": "mention"})
     );
     step("a mention is delivered, and one from before the first start isn't");
     check_bad_events(&mut f);
@@ -300,7 +307,8 @@ fn check_backlog(f: &mut Fixture) -> String {
     let direct_meta = got.iter().find(|g| g["meta"]["kind"] == "direct").unwrap();
     assert_eq!(
         direct_meta["meta"],
-        json!({"sender": walk.user, "human": "yes", "chat_id": format!("@{}", walk.user), "kind": "direct"})
+        json!({"sender": walk.user, "human": "yes", "chat_id": format!("@{}", walk.user),
+               "message_id": direct_meta["meta"]["message_id"], "kind": "direct"})
     );
     let invite = json!({"kind": "invite", "sender": walk.user, "chat_id": "#sig-test"});
     assert!(got.iter().any(|g| g["meta"] == invite), "{got:?}");
@@ -380,7 +388,10 @@ fn check_tools(f: &mut Fixture, direct: &str) {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["reply", "post_image", "room_history", "rooms"]);
+    assert_eq!(
+        names,
+        ["reply", "post_image", "react", "room_history", "rooms"]
+    );
     assert_eq!(
         tools[0]["inputSchema"]["required"],
         json!(["chat_id", "text"])
@@ -502,7 +513,7 @@ fn check_tools(f: &mut Fixture, direct: &str) {
         lines.len() == 3
             && lines
                 .iter()
-                .all(|l| full_match(&format!(r"\[\d\d:\d\d\] {commons} <@\w+> .*"), l)),
+                .all(|l| full_match(&format!(r"\[\d\d:\d\d\] {commons} \$\w+ <@\w+> .*"), l)),
         "{lines:?}"
     );
     assert!(
@@ -519,14 +530,14 @@ fn check_tools(f: &mut Fixture, direct: &str) {
         everything
             .last()
             .unwrap()
-            .contains(&format!("#sig-test <@{SLOT}> [image real.png]")),
+            .ends_with(&format!(" <@{SLOT}> [image real.png]"))
+            && everything.last().unwrap().contains("] #sig-test $"),
         "{:?}",
         &everything[everything.len().saturating_sub(3)..]
     );
     assert!(
-        everything
-            .iter()
-            .any(|l| l.contains(&format!("@{name} <@{SLOT}> to you alone"))),
+        everything.iter().any(|l| l.contains(&format!("@{name} $"))
+            && l.ends_with(&format!(" <@{SLOT}> to you alone"))),
         "{everything:?}"
     );
     assert_eq!(
@@ -689,7 +700,8 @@ fn check_people(f: &mut Fixture) -> (Client, Client) {
     let got = walk.bridge.expect("a bare name from a human", "mention");
     assert_eq!(
         got["meta"],
-        json!({"sender": walk.other_human, "human": "yes", "chat_id": walk.commons, "kind": "mention"})
+        json!({"sender": walk.other_human, "human": "yes", "chat_id": walk.commons,
+               "message_id": got["meta"]["message_id"], "kind": "mention"})
     );
     // From an account that is nobody's, a bare name is not a mention, and it
     // is heard as part of the conversation there is.
@@ -782,7 +794,7 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
     assert_eq!(got["meta"], json!({"kind": "digest"}), "{got}");
     assert!(
         full_match(
-            &format!(r"\[\d\d:\d\d\] {commons} <@{name}> said to nobody in particular"),
+            &format!(r"\[\d\d:\d\d\] {commons} \$\w+ <@{name}> said to nobody in particular"),
             content(&got).split('\n').next().unwrap()
         ),
         "{got}"
