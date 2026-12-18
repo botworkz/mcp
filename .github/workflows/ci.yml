@@ -125,6 +125,10 @@ jobs:
       with:
         pattern: '*-binary'
         path: .ci-artifacts
+        # Every binary straight into .ci-artifacts: without this, one
+        # matching artifact is extracted there but several each get a
+        # directory, and matrix-bridge uploads none, so echo is now alone.
+        merge-multiple: true
 
     - name: Publish container images
       if: steps.version.outputs.is_release == 'true'
@@ -133,7 +137,7 @@ jobs:
         VERSION="${{ steps.version.outputs.version }}"
         for crate in echo; do
           binary="botwork-mcp-${crate}"
-          install -D -m 0755 ".ci-artifacts/${crate}-binary/${binary}" ".ci-prebuilt/${crate}/${binary}"
+          install -D -m 0755 ".ci-artifacts/${binary}" ".ci-prebuilt/${crate}/${binary}"
           docker buildx build \
             --platform linux/amd64 \
             --push \
@@ -154,7 +158,7 @@ jobs:
         set -euo pipefail
         {
           echo 'files<<EOF'
-          find .ci-artifacts -mindepth 2 -maxdepth 2 -type f | sort
+          find .ci-artifacts -mindepth 1 -maxdepth 1 -type f | sort
           echo 'EOF'
         } >> "$GITHUB_OUTPUT"
 
