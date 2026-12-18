@@ -8,13 +8,39 @@ of an MCP client that takes channel pushes. Its binary is `matrix-bridge`.
 - pushes what is said in the account's rooms into the session, as
   notifications on the client's channel (`bridge.channel` in the config,
   sent as `notifications/<channel>`): `mention`, `direct`, `conversation`,
-  `invite`, and a `digest` of the rest every so often. With no channel set,
-  nothing is pushed and only the tools answer;
-- gives the session the tools `reply`, `post_image`, `room_history` and
-  `rooms`;
+  `reaction`, `invite`, and a `digest` of the rest every so often. With no
+  channel set, nothing is pushed and only the tools answer;
+- gives the session the tools `reply`, `post_image`, `react`,
+  `room_history` and `rooms`;
 - posts an automatic "busy" note when a mention goes unanswered;
 - keeps the place it has got to, so that what is sent while it is down is
   delivered at its next start (with `sent="HH:MM"` when it is late).
+
+What is delivered is messages (`m.room.message`) and reactions (`m.reaction`)
+of others; the account's own are not. A reaction is delivered as
+`ann reacted 👍 to tester: "the start of the message…"`, with whose message it
+was in `reacted_to` and its id in `reacted_to_id`. It is pushed, as a
+`reaction`, when it is to one of the account's own messages, in a direct chat,
+or in a room where a conversation is going on; otherwise it goes to the digest.
+An account that is no human's is heard as for its messages. A reaction gets no
+"busy" note, and neither starts a conversation nor keeps one going. The
+message it quotes is the one the bridge has seen (or sent), or else is fetched
+from the homeserver; if it can't be had, the reaction comes without the quote. Reactions are in `room_history`, and a sync that passes one
+over is made good as for a message. Taking a reaction back (redacting it) is
+not delivered. A reaction that isn't made as it should be (no `m.relates_to`,
+`event_id` or `key`, or not text) is passed over, and a very long key is cut.
+
+Every message or reaction pushed has the id of its event in `message_id`. A
+line of a digest or of `room_history` shows the short form of it, `$` and its
+first eight letters, before the sender: `[10:15] #main $Kx3fQ9aB <@ann> hi`.
+The bridge takes a short form back to the whole id while it remembers the
+message (the last 2000 it has seen or posted, of which a restart keeps what
+the rooms' last messages have), and only if no other message it remembers
+has the same short form; the whole id is always taken. `react` (`chat_id`,
+`message_id`, `emoji`) reacts to a message with an emoji of at most 32
+letters. Where it can react is where `reply` can post, and the message must
+be of that chat if the bridge knows it. The session's own reaction is in
+`room_history` and is not delivered back to it.
 
 `matrix-bridge log` keeps its place likewise, so the log has what was said
 while it was off.

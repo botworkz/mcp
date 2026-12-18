@@ -22,6 +22,8 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'~');
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// For fetching the event a reaction is to: the quote is optional.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A part of a path or a query, quoted.
 pub fn q(text: &str) -> String {
@@ -483,13 +485,24 @@ impl Client {
     }
 
     pub async fn send(&self, room_id: &str, content: &Value) -> Result<String, Error> {
+        self.send_event(room_id, "m.room.message", content).await
+    }
+
+    /// Posts an event of a `kind` to a room: the id the server gave it.
+    pub async fn send_event(
+        &self,
+        room_id: &str,
+        kind: &str,
+        content: &Value,
+    ) -> Result<String, Error> {
         let n = self.txn.fetch_add(1, Ordering::Relaxed) + 1;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let path = format!(
-            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}-{n}",
+            "/_matrix/client/v3/rooms/{}/send/{}/{}-{n}",
             q(room_id),
+            q(kind),
             now.as_millis()
         );
         field(
@@ -582,6 +595,39 @@ impl Client {
         };
         let end = page.get("end").and_then(Value::as_str).map(String::from);
         Ok((chunk, end))
+    }
+
+    /// Reacts to the event `event_id` of a room with `key`.
+    pub async fn react(&self, room_id: &str, event_id: &str, key: &str) -> Result<String, Error> {
+        let content = json!({"m.relates_to": {
+            "rel_type": "m.annotation", "event_id": event_id, "key": key}});
+        self.send_event(room_id, "m.reaction", &content).await
+    }
+
+    /// Fetches one event. It is only wanted for the quote of a reaction, and
+    /// is fetched while a sync is handled, so a slow server gets
+    /// `EVENT_TIMEOUT` in all (retries included), not the usual `TIMEOUT`.
+    pub async fn event(&self, room_id: &str, event_id: &str) -> Result<Value, Error> {
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/event/{}",
+            q(room_id),
+            q(event_id)
+        );
+        let fetch = async {
+            let answer = request(
+                &self.url,
+                Method::GET,
+                &path,
+                Body::None,
+                Some(&self.token),
+                EVENT_TIMEOUT,
+            )
+            .await?;
+            as_json(answer).await
+        };
+        tokio::time::timeout(EVENT_TIMEOUT, fetch)
+            .await
+            .unwrap_or_else(|_| Err(Error::Other(format!("no answer within {EVENT_TIMEOUT:?}"))))
     }
 
     /// Says a message was read.

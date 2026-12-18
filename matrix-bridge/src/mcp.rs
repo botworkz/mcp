@@ -47,6 +47,15 @@ fn tools(cfg: &Config) -> Value {
              "chat_id": param("post_image", "chat_id", "string", None),
              "path": param("post_image", "path", "string", Some("Absolute path to the file")),
              "caption": param("post_image", "caption", "string", None)}, "required": ["chat_id", "path"]}},
+        {"name": "react",
+         "description": described("react", "React to a message with an emoji. The message is the \
+                                            message_id of its event, or the $… a digest or \
+                                            room_history line shows for it."),
+         "inputSchema": {"type": "object", "properties": {
+             "chat_id": param("react", "chat_id", "string", Some("The message's chat")),
+             "message_id": param("react", "message_id", "string", Some("The message's id")),
+             "emoji": param("react", "emoji", "string", Some("The reaction, e.g. 👍"))},
+             "required": ["chat_id", "message_id", "emoji"]}},
         {"name": "room_history",
          "description": described("room_history", "Recent messages you've seen, oldest first, optionally \
                                                    for one chat. Also clears the pending digest."),

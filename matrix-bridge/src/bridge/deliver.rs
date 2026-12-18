@@ -11,7 +11,8 @@ use super::router::Route;
 use super::{Bridge, media};
 use crate::config::{bare, short};
 use crate::error::{Error, log_err};
-use crate::events::{self, Event, Message, State};
+use crate::events::{self, Event, Message, Reaction, State};
+use crate::format;
 use crate::matrix::Client;
 
 impl Bridge {
@@ -119,9 +120,9 @@ impl Bridge {
             }
             for event in events {
                 let result = match event {
-                    Ok(event) if event.is("m.room.message") => {
+                    Ok(event) if is_delivered(event) => {
                         let handled =
-                            guarded(self.on_message(client, room_id, event, replay, false)).await;
+                            guarded(self.on_event(client, room_id, event, replay, false)).await;
                         let outcome = handled.unwrap_or_else(|panic| {
                             Err(Error::Other(format!("a fault of the bridge: {panic}")))
                         });
@@ -208,9 +209,25 @@ impl Bridge {
         Ok(())
     }
 
-    /// Delivers a message of somebody else as the router says. `late` is one
-    /// recovered from a room's history.
-    pub(super) async fn on_message(
+    /// Delivers a message or a reaction of somebody else as the router says.
+    /// `late` is one recovered from a room's history.
+    pub(super) async fn on_event(
+        self: &Arc<Self>,
+        client: &Client,
+        room_id: &str,
+        event: &Event,
+        replay: bool,
+        late: bool,
+    ) -> Result<(), Error> {
+        if event.is("m.reaction") {
+            self.on_reaction(client, room_id, event, replay, late).await
+        } else {
+            self.on_message(client, room_id, event, replay, late).await
+        }
+    }
+
+    /// Delivers a message of somebody else as the router says.
+    async fn on_message(
         self: &Arc<Self>,
         client: &Client,
         room_id: &str,
@@ -221,25 +238,21 @@ impl Bridge {
         let cfg = &self.cfg;
         let sender = event.sender.clone().unwrap_or_default();
         if sender == client.me {
+            // Not delivered, but known: a reaction to it is to the account.
+            if let (Some(id), Ok(msg)) = (&event.event_id, Message::read(&event.content)) {
+                self.st().record.remember(id, room_id, &sender, &said(&msg));
+            }
             return Ok(());
         }
         // One that was recovered from a room's history may come in a sync
         // after all: it is dealt with once.
-        if !replay
-            && !late
-            && let Some(id) = &event.event_id
-            && self.st().handled.is_handled(room_id, id)
-        {
+        if !replay && !late && self.dealt_with(room_id, event) {
             return Ok(());
         }
         let msg = Message::read(&event.content).map_err(Error::Other)?;
         if replay {
             // Not fetched: nobody is shown a message from before the start.
-            let text = match msg.media() {
-                Some(kind) => format!("[{kind}] {}", msg.body).trim().to_string(),
-                None => msg.body.clone(),
-            };
-            self.record(room_id, &sender, &text, Some(event));
+            self.record(room_id, &sender, &said(&msg), Some(event));
             return Ok(());
         }
         let text = match msg.media() {
@@ -255,7 +268,8 @@ impl Bridge {
             let direct = st.rooms.direct.contains_key(room_id);
             let route = st.router.route(&client.me, room_id, &sender, direct, &msg);
             if route == Route::Digest {
-                st.record.for_digest(&chat, short(&sender), &text, ts);
+                st.record
+                    .for_digest(&chat, short(&sender), &text, event.event_id.as_deref(), ts);
             }
             (chat, route)
         };
@@ -266,6 +280,9 @@ impl Bridge {
         meta.insert("sender".into(), json!(bare(&sender)));
         meta.insert("human".into(), json!(if human { "yes" } else { "no" }));
         meta.insert("chat_id".into(), json!(chat));
+        if let Some(id) = &event.event_id {
+            meta.insert("message_id".into(), json!(id));
+        }
         if late || is_late(ts, cfg.late) {
             // It was sent while the bridge was down, or couldn't reach the
             // server, or the server's sync had passed it over.
@@ -283,6 +300,130 @@ impl Bridge {
             self.expect_reply(room_id, &sender);
         }
         Ok(())
+    }
+
+    /// Whether an event was dealt with already.
+    fn dealt_with(&self, room_id: &str, event: &Event) -> bool {
+        event
+            .event_id
+            .as_ref()
+            .is_some_and(|id| self.st().handled.is_handled(room_id, id))
+    }
+
+    /// Delivers a reaction of somebody else as the router says: who reacted,
+    /// with what, to whose message, and the start of it, as far as that can
+    /// be known. One that was taken back (redacted) is nothing.
+    async fn on_reaction(
+        self: &Arc<Self>,
+        client: &Client,
+        room_id: &str,
+        event: &Event,
+        replay: bool,
+        late: bool,
+    ) -> Result<(), Error> {
+        let cfg = &self.cfg;
+        let sender = event.sender.clone().unwrap_or_default();
+        if sender == client.me {
+            return Ok(());
+        }
+        if !replay && !late && self.dealt_with(room_id, event) {
+            return Ok(());
+        }
+        let Some(reaction) = Reaction::read(&event.content).map_err(Error::Other)? else {
+            return Ok(());
+        };
+        let known = self.st().record.said(&reaction.event_id);
+        let known = match known {
+            Some(known) => Some(known),
+            // Not fetched at a start: what isn't delivered needs no quote.
+            None if replay => None,
+            None => self.fetch_said(client, room_id, &reaction.event_id).await,
+        };
+        let (to, quote) = match &known {
+            Some((to, quote)) => (
+                Some(to.as_str()).filter(|t| !t.is_empty()),
+                Some(quote.as_str()),
+            ),
+            None => (None, None),
+        };
+        let text = format::reacted(&reaction.key, to.map(bare), quote);
+        self.record(room_id, &sender, &text, Some(event));
+        if replay {
+            return Ok(());
+        }
+        let human = cfg.is_human(&sender);
+        let ts = event.origin_server_ts;
+        let mine = to == Some(client.me.as_str());
+        let (chat, route) = {
+            let mut st = self.st();
+            let chat = st.rooms.name(room_id);
+            let direct = st.rooms.direct.contains_key(room_id);
+            let route = st.router.route_reaction(room_id, &sender, direct, mine);
+            if route == Route::Digest {
+                st.record
+                    .for_digest(&chat, short(&sender), &text, event.event_id.as_deref(), ts);
+            }
+            (chat, route)
+        };
+        let Route::Push { kind, .. } = route else {
+            return Ok(());
+        };
+        let mut meta = Map::new();
+        meta.insert("sender".into(), json!(bare(&sender)));
+        meta.insert("human".into(), json!(if human { "yes" } else { "no" }));
+        meta.insert("chat_id".into(), json!(chat));
+        if let Some(id) = &event.event_id {
+            meta.insert("message_id".into(), json!(id));
+        }
+        if let Some(to) = to {
+            meta.insert("reacted_to".into(), json!(bare(to)));
+        }
+        meta.insert("reacted_to_id".into(), json!(reaction.event_id));
+        if late || is_late(ts, cfg.late) {
+            meta.insert("sent".into(), json!(sent_at(ts)));
+        }
+        meta.insert("kind".into(), json!(kind));
+        if !self.passive {
+            push(cfg, &format!("{} {text}", bare(&sender)), meta)?;
+            if let Some(id) = &event.event_id {
+                let _ = self.receipts.0.send((room_id.to_string(), id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Who sent an event the bridge doesn't know (a full id, or none if it
+    /// doesn't say), and the start of what it says if it is a message, as
+    /// the homeserver has it. If it can't be had, that is said, and it is
+    /// nothing: a reaction to it is delivered without.
+    async fn fetch_said(
+        &self,
+        client: &Client,
+        room_id: &str,
+        event_id: &str,
+    ) -> Option<(String, String)> {
+        let fetched = client.event(room_id, event_id).await.and_then(|v| {
+            serde_json::from_value::<Event>(v).map_err(|e| Error::Other(e.to_string()))
+        });
+        let event = match fetched {
+            Ok(event) => event,
+            Err(e) => {
+                log_err(format!(
+                    "can't fetch {event_id} in {}, which was reacted to: {e}",
+                    self.room_name(room_id)
+                ));
+                return None;
+            }
+        };
+        let sender = event.sender.clone().unwrap_or_default();
+        let text = match Message::read(&event.content) {
+            Ok(msg) if event.is("m.room.message") => said(&msg),
+            _ => String::new(),
+        };
+        if !sender.is_empty() {
+            self.st().record.remember(event_id, room_id, &sender, &text);
+        }
+        Some((sender, crate::format::start_of(&text, crate::format::QUOTE)))
     }
 
     /// A message waits on an answer: if the session posts nothing in a while,
@@ -308,13 +449,26 @@ impl Bridge {
             return;
         };
         match client.send_text(&self.cfg, room_id, &text, &[sender]).await {
-            Ok(_) => {
+            Ok(id) => {
                 // Only a note that was posted stands in the way of the next.
                 self.st().ack.posted();
-                self.record(room_id, &client.me, &text, None);
+                self.record_mine(room_id, &client.me, &text, &id);
             }
             Err(e) => log_err(format!("auto-ack failed: {e}")),
         }
+    }
+}
+
+/// Whether an event is one that is delivered: a message or a reaction.
+pub(super) fn is_delivered(event: &Event) -> bool {
+    event.is("m.room.message") || event.is("m.reaction")
+}
+
+/// What a message says, as it is shown without its media fetched.
+fn said(msg: &Message) -> String {
+    match msg.media() {
+        Some(kind) => format!("[{kind}] {}", msg.body).trim().to_string(),
+        None => msg.body.clone(),
     }
 }
 

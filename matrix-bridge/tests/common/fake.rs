@@ -75,6 +75,12 @@ pub struct State {
     pub receipt_wait: f64,
     /// It is answered 500.
     pub receipt_broken: bool,
+    /// The ids of the events asked for one by one.
+    pub fetched: Vec<String>,
+    /// Seconds an event asked for one by one takes to be answered.
+    pub event_wait: f64,
+    /// (room, type, content) of every event the bridge posted.
+    pub posted: Vec<(String, String, Value)>,
 }
 
 struct Shared {
@@ -359,6 +365,27 @@ fn handle(shared: &Shared, r: &Request) -> Reply {
                 page.push('}');
                 return Reply::bytes(200, page.into_bytes());
             }
+            if path.contains("/event/") {
+                // An event of the room's history, by its id.
+                let id = decode(path.rsplit('/').next().unwrap());
+                let wait = {
+                    let mut st = lock();
+                    st.fetched.push(id.clone());
+                    st.event_wait
+                };
+                sleep(wait);
+                let st = lock();
+                let found = st.room.iter().find(|e| {
+                    serde_json::from_str::<Value>(e).is_ok_and(|e| e["event_id"] == id.as_str())
+                });
+                if let Some(event) = found {
+                    return Reply::bytes(200, event.clone().into_bytes());
+                }
+                return Reply::json(
+                    404,
+                    &json!({"errcode": "M_NOT_FOUND", "error": "Event not found"}),
+                );
+            }
             if path.ends_with("/joined_rooms") {
                 return Reply::json(200, &json!({"joined_rooms": [ROOM]}));
             }
@@ -389,6 +416,19 @@ fn handle(shared: &Shared, r: &Request) -> Reply {
             Reply::json(200, &json!({}))
         }
         "PUT" => {
+            if let Some((room, kind)) = path
+                .strip_prefix("/_matrix/client/v3/rooms/")
+                .and_then(|rest| rest.split_once("/send/"))
+                .and_then(|(room, rest)| Some((decode(room), decode(rest.split_once('/')?.0))))
+            {
+                let content: Value = serde_json::from_slice(&r.body).expect("an event of JSON");
+                let mut st = lock();
+                st.posted.push((room, kind.clone(), content));
+                if kind != "m.room.message" {
+                    let n = st.posted.len();
+                    return Reply::json(200, &json!({"event_id": format!("$posted{n}")}));
+                }
+            }
             if path.contains("/send/m.room.message/") {
                 let mut st = lock();
                 st.sent
@@ -435,6 +475,25 @@ pub fn said_with(body: &str, sender: &str, ts: Option<Value>, more: Value) -> Va
         "event_id": format!("$e{}", COUNTER.fetch_add(1, Ordering::Relaxed)),
         "sender": sender,
         "origin_server_ts": ts.unwrap_or(json!(now_ms())),
+        "content": content,
+    })
+}
+
+/// A reaction of `sender` with `key` to the event `to`, now.
+pub fn reacted(sender: &str, to: &str, key: &str) -> Value {
+    reaction_with(
+        sender,
+        json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": to, "key": key}}),
+    )
+}
+
+/// A reaction with this content.
+pub fn reaction_with(sender: &str, content: Value) -> Value {
+    json!({
+        "type": "m.reaction",
+        "event_id": format!("$r{}", COUNTER.fetch_add(1, Ordering::Relaxed)),
+        "sender": sender,
+        "origin_server_ts": now_ms(),
         "content": content,
     })
 }

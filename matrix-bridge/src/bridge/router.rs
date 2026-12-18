@@ -108,21 +108,53 @@ impl Router {
                 return Route::Digest;
             }
         };
-        if !human {
-            let cfg = self.cfg.clone();
-            match &cfg.bots {
-                Some(bots) if bots.iter().any(|b| b == bare(sender)) => {}
-                Some(_) => return Route::Digest,
-                None if self.bot_allowed(sender) => {}
-                // Over its allowance: kept for the digest. Nothing is lost.
-                None => return Route::Digest,
-            }
+        if !human && !self.bot_heard(sender) {
+            return Route::Digest;
         }
         // Being addressed starts a conversation, and a human keeps one going.
         if kind == "mention" || (kind == "conversation" && human) {
             self.engage(room_id);
         }
         Route::Push { kind, wants_reply }
+    }
+
+    /// Whether what an account that is no human's addresses to the account
+    /// is pushed: if the role names it, or if the role names no bots and it
+    /// has pushes left. Over its allowance it is kept for the digest; nothing
+    /// is lost.
+    fn bot_heard(&mut self, sender: &str) -> bool {
+        let cfg = self.cfg.clone();
+        match &cfg.bots {
+            Some(bots) => bots.iter().any(|b| b == bare(sender)),
+            None => self.bot_allowed(sender),
+        }
+    }
+
+    /// What becomes of a reaction of somebody else, `mine` if it is to one
+    /// of the account's own messages.
+    ///
+    /// It is heard as a message is that addresses the account if it is to
+    /// one of its own, or is in a direct chat, and as a line of a conversation if one is going on in the
+    /// room. Whose it is counts as for a message. It waits on no answer, and
+    /// neither starts a conversation nor keeps one going. Anything else goes
+    /// to the digest.
+    pub fn route_reaction(
+        &mut self,
+        room_id: &str,
+        sender: &str,
+        direct: bool,
+        mine: bool,
+    ) -> Route {
+        if !(direct || mine || self.engaged(room_id)) {
+            return Route::Digest;
+        }
+        if !self.cfg.is_human(sender) && !self.bot_heard(sender) {
+            return Route::Digest;
+        }
+        Route::Push {
+            kind: "reaction",
+            wants_reply: false,
+        }
     }
 
     /// A conversation in the room starts, or goes on, from now.
@@ -436,6 +468,54 @@ pub(super) mod tests {
             );
             assert_eq!(
                 b.route(ME, "!a", "@bot:s", false, &said("@me")),
+                Route::Digest
+            );
+        }
+    }
+
+    #[test]
+    fn reactions() {
+        let mut b = router(&[]);
+        let reaction = push("reaction", false);
+        // A human's to the account's own message, or in a direct chat: heard.
+        assert_eq!(b.route_reaction("!a", "@ann:s", false, true), reaction);
+        assert_eq!(b.route_reaction("!dm", "@ann:s", true, false), reaction);
+        // To somebody else's: for the digest; and it starts no conversation.
+        assert_eq!(
+            b.route_reaction("!a", "@ann:s", false, false),
+            Route::Digest
+        );
+        assert!(!b.engaged("!a"));
+        // Unless there is one going on in the room.
+        b.engage("!a");
+        assert_eq!(b.route_reaction("!a", "@ann:s", false, false), reaction);
+        assert_eq!(
+            b.route_reaction("!b", "@ann:s", false, false),
+            Route::Digest
+        );
+        // A bot's are heard as its messages are: so many, and then the digest.
+        assert_eq!(b.route_reaction("!b", "@bot:s", false, true), reaction);
+        assert_eq!(b.route_reaction("!a", "@bot:s", false, false), reaction);
+        assert_eq!(b.route_reaction("!b", "@bot:s", false, true), Route::Digest);
+        assert_eq!(
+            b.route_reaction("!dm", "@bot:s", true, false),
+            Route::Digest
+        );
+        assert_eq!(
+            b.route_reaction("!c", "@bot:s", false, false),
+            Route::Digest
+        );
+        // And its messages share the count.
+        assert_eq!(
+            b.route(ME, "!b", "@bot:s", false, &said("@me hi")),
+            Route::Digest
+        );
+        // A role hears the bots it names, and no others.
+        let mut b = router(&[("MATRIX_BRIDGE_ROLE", "keeper")]);
+        for _ in 0..5 {
+            assert_eq!(b.route_reaction("!a", "@bot:s", false, true), reaction);
+            assert_eq!(
+                b.route_reaction("!a", "@other:s", false, true),
                 Route::Digest
             );
         }
