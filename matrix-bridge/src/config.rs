@@ -90,6 +90,7 @@ struct BridgeSettings {
     late: i64,
     backlog: u32,
     new_room: usize,
+    thread_context: usize,
     bot_mentions: usize,
     bot_window: u64,
     max_media: u64,
@@ -110,6 +111,7 @@ impl Default for BridgeSettings {
             late: 120,
             backlog: 100,
             new_room: 10,
+            thread_context: 5,
             bot_mentions: 4,
             bot_window: 600,
             max_media: 20 * 1024 * 1024,
@@ -154,6 +156,9 @@ pub struct Tool {
     pub params: BTreeMap<String, String>,
 }
 
+/// The most of a thread's replies that are given as what came before.
+pub const MAX_THREAD_CONTEXT: usize = 50;
+
 #[derive(Debug)]
 pub struct Config {
     pub url: String,
@@ -188,6 +193,9 @@ pub struct Config {
     pub backlog: u32,
     /// How many of a room's messages someone invited to it is given.
     pub new_room: usize,
+    /// How many of a thread's last replies someone named in it for the first
+    /// time is given, with its first message.
+    pub thread_context: usize,
     pub bot_mentions: usize,
     pub bot_window: u64,
     /// The most bytes of an image or file that are fetched and saved.
@@ -398,6 +406,15 @@ impl Config {
             late: seconds("MATRIX_BRIDGE_LATE", b.late)?,
             backlog: b.backlog,
             new_room: b.new_room,
+            thread_context: match env("MATRIX_BRIDGE_THREAD_CONTEXT") {
+                Some(v) => v.trim().parse::<usize>().map_err(|_| {
+                    Error::Other(format!(
+                        "MATRIX_BRIDGE_THREAD_CONTEXT is not a number: {v:?}"
+                    ))
+                })?,
+                None => b.thread_context,
+            }
+            .min(MAX_THREAD_CONTEXT),
             bot_mentions: b.bot_mentions,
             bot_window: b.bot_window.min(MAX_SECONDS as u64),
             max_media: b.max_media,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::Bridge;
 use super::record::HISTORY;
@@ -18,19 +18,31 @@ const MAX_KEY: usize = 32;
 /// The id of a message the session names, as it gave it: `$` and some
 /// letters, with no space in them.
 fn message_id(value: Option<&Value>) -> Result<String, Error> {
+    id_of("message_id", value)
+}
+
+/// As `message_id`, of the argument `name`.
+fn id_of(name: &str, value: Option<&Value>) -> Result<String, Error> {
     let id = text_of(value).trim().to_string();
     if !id.starts_with('$')
         || id.len() < 2
         || id.len() > crate::events::MAX_EVENT_ID
         || id.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(Error::Other(
-            "message_id is not the id of a message (an event's message_id, \
+        return Err(Error::Other(format!(
+            "{name} is not the id of a message (an event's message_id, \
              or the $… a line shows)"
-                .into(),
-        ));
+        )));
     }
     Ok(id)
+}
+
+/// An optional id argument: none if it isn't given.
+fn maybe_id(name: &str, value: Option<&Value>) -> Result<Option<String>, Error> {
+    match value {
+        Some(v) if truthy(v) => id_of(name, Some(v)).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// The reaction the session sends: some text (mostly an emoji), on one line
@@ -133,13 +145,99 @@ impl Bridge {
     }
 
     /// A post answers whoever was waiting: no "busy" note is due any more,
-    /// and the conversation in the room goes on.
-    fn before_send(&self, room_id: &str) {
+    /// and the conversation in the room goes on. One in a thread keeps to
+    /// the thread, which the account is in from then on.
+    fn before_send(&self, room_id: &str, thread: Option<&str>) {
         let mut st = self.st();
         st.ack.answered();
-        if !st.rooms.direct.contains_key(room_id) {
-            st.router.engage(room_id);
+        match thread {
+            Some(root) => st.router.join_thread(root),
+            None if !st.rooms.direct.contains_key(room_id) => st.router.engage(room_id),
+            None => {}
         }
+    }
+
+    /// The whole id of a message the session names, which must be in `room`.
+    fn named(&self, given: &str, room: &str) -> Result<String, Error> {
+        let (id, known_room) = self.st().record.resolve(given).map_err(Error::Other)?;
+        if known_room.is_some_and(|r| r != room) {
+            return Err(Error::Other(format!(
+                "{id} is not in {}",
+                self.room_name(room)
+            )));
+        }
+        Ok(id)
+    }
+
+    /// The root of the thread `id` is in, or `id` if it is in none: a post
+    /// can only start a thread on a message that isn't in one, so naming a
+    /// reply in a thread means its thread.
+    async fn root_of(&self, room: &str, id: String) -> Result<String, Error> {
+        if self.st().router.is_root(&id) {
+            return Ok(id);
+        }
+        let client = self.client()?;
+        let event = client.event(room, &id).await.map_err(|e| {
+            Error::Other(format!(
+                "can't tell whether {id} is in a thread ({e}); pass the thread's first message"
+            ))
+        })?;
+        let root = event
+            .get("content")
+            .and_then(crate::events::Relation::read)
+            .and_then(|r| r.thread().map(String::from));
+        Ok(root.unwrap_or(id))
+    }
+
+    /// The `m.relates_to` of a post in the thread of `root`: an answer to
+    /// `reply_to`, or else to the thread's latest message, as a fallback for
+    /// clients that know no threads.
+    pub(super) fn in_thread_of(&self, root: &str, reply_to: Option<&str>) -> Value {
+        let latest = match reply_to {
+            Some(id) => id.to_string(),
+            None => self.st().router.latest(root),
+        };
+        json!({"rel_type": "m.thread", "event_id": root,
+               "is_falling_back": reply_to.is_none(),
+               "m.in_reply_to": {"event_id": latest}})
+    }
+
+    /// The whole thread of `root`: its first message and its newest replies,
+    /// `limit` lines in all, oldest first.
+    async fn thread_history(&self, room: &str, root: &str, limit: usize) -> Result<String, Error> {
+        let client = self.client()?;
+        // The newest replies, newest first, and then the first message.
+        let mut events = if limit > 1 {
+            client.thread(room, root, limit - 1).await?
+        } else {
+            Vec::new()
+        };
+        events.push(client.event(room, root).await?);
+        events.reverse();
+        let chat = self.room_name(room);
+        let lines: Vec<String> = events
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<crate::events::Event>(v).ok())
+            .filter(|e| e.is("m.room.message"))
+            .filter_map(|e| {
+                let msg = crate::events::Message::read(&e.content).ok()?;
+                let id = e.event_id.as_deref();
+                let sender = e.sender.clone().unwrap_or_default();
+                let text = super::record::in_thread((id != Some(root)).then_some(root), &msg.body);
+                Some(super::record::line(
+                    e.origin_server_ts,
+                    &chat,
+                    id,
+                    crate::config::short(&sender),
+                    &text,
+                ))
+            })
+            .collect();
+        Ok(if lines.is_empty() {
+            "(nothing yet)".into()
+        } else {
+            lines.join("\n")
+        })
     }
 
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<String, Error> {
@@ -149,14 +247,35 @@ impl Bridge {
         };
         match name {
             "reply" => {
+                let thread = maybe_id("thread", args.get("thread"))?;
+                let reply_to = maybe_id("reply_to", args.get("reply_to"))?;
                 self.wait_ready().await?;
                 let room = self.target_room(&chat_id()).await?;
-                self.before_send(&room);
+                let thread = match thread.map(|t| self.named(&t, &room)).transpose()? {
+                    Some(id) => Some(self.root_of(&room, id).await?),
+                    None => None,
+                };
+                let reply_to = reply_to.map(|r| self.named(&r, &room)).transpose()?;
+                let relates = match (&thread, &reply_to) {
+                    (Some(root), reply_to) => Some(self.in_thread_of(root, reply_to.as_deref())),
+                    (None, Some(to)) => Some(json!({"m.in_reply_to": {"event_id": to}})),
+                    (None, None) => None,
+                };
+                self.before_send(&room, thread.as_deref());
                 let text = text_of(args.get("text"));
                 let client = self.client()?;
-                let id = client.send_text(&self.cfg, &room, &text, &[]).await?;
-                self.record_mine(&room, &client.me, &text, &id);
-                Ok(format!("sent to {}", self.room_name(&room)))
+                let id = client
+                    .send_text(&self.cfg, &room, &text, &[], relates.as_ref())
+                    .await?;
+                self.record_mine(&room, &client.me, &text, &id, thread.as_deref());
+                if let Some(root) = &thread {
+                    self.st().router.in_thread(root, &id);
+                }
+                let place = match &thread {
+                    Some(root) => format!(" (thread {})", super::record::short_id(root)),
+                    None => String::new(),
+                };
+                Ok(format!("sent to {}{place}", self.room_name(&room)))
             }
             "post_image" => {
                 self.wait_ready().await?;
@@ -165,7 +284,7 @@ impl Bridge {
                     Some(p) if !p.is_null() => expand(&text_of(Some(p))),
                     _ => return Err(Error::Other("no path".into())),
                 };
-                self.before_send(&room);
+                self.before_send(&room, None);
                 let client = self.client()?;
                 let id = client
                     .send_image(&room, &path, &text_of(args.get("caption")))
@@ -174,7 +293,7 @@ impl Bridge {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.record_mine(&room, &client.me, &format!("[image {name}]"), &id);
+                self.record_mine(&room, &client.me, &format!("[image {name}]"), &id, None);
                 Ok(format!("posted {name} to {}", self.room_name(&room)))
             }
             "react" => {
@@ -182,13 +301,7 @@ impl Bridge {
                 let key = reaction_key(args.get("emoji"))?;
                 self.wait_ready().await?;
                 let room = self.target_room(&chat_id()).await?;
-                let (id, known_room) = self.st().record.resolve(&id).map_err(Error::Other)?;
-                if known_room.is_some_and(|r| r != room) {
-                    return Err(Error::Other(format!(
-                        "{id} is not in {}",
-                        self.room_name(&room)
-                    )));
-                }
+                let id = self.named(&id, &room)?;
                 // An answer to whoever waits, but no post that starts a
                 // conversation.
                 self.st().ack.answered();
@@ -201,7 +314,7 @@ impl Bridge {
                     to.as_deref().map(crate::config::bare),
                     quote.as_deref(),
                 );
-                self.record_mine(&room, &client.me, &text, &sent);
+                self.record_mine(&room, &client.me, &text, &sent, None);
                 Ok(format!("reacted {key} in {}", self.room_name(&room)))
             }
             "room_history" => {
@@ -210,6 +323,21 @@ impl Bridge {
                     .get("chat_id")
                     .filter(|v| truthy(v))
                     .map(|v| text_of(Some(v)));
+                if let Some(thread) = maybe_id("thread", args.get("thread"))? {
+                    self.wait_ready().await?;
+                    let (root, known_room) =
+                        self.st().record.resolve(&thread).map_err(Error::Other)?;
+                    let room = match (known_room, want) {
+                        (Some(room), _) => room,
+                        (None, Some(chat)) => self.target_room(&chat).await?,
+                        (None, None) => {
+                            return Err(Error::Other(format!(
+                                "where {root} is isn't known: give its chat_id"
+                            )));
+                        }
+                    };
+                    return self.thread_history(&room, &root, limit).await;
+                }
                 Ok(self.st().record.history(limit, want.as_deref()))
             }
             "rooms" => {

@@ -1488,6 +1488,325 @@ fn reactions_slow_server() {
 }
 
 #[test]
+fn threads() {
+    // a reply in a thread the session started or wrote in is pushed, with
+    // the start of the thread; it answers in the thread
+    let mut case = Case::new("threads");
+    case.start();
+    assert_eq!(
+        case.bridge.tool(
+            "reply",
+            json!({"chat_id": "#main", "text": "shall I push it?"})
+        ),
+        "sent to #main"
+    );
+    let yes = in_thread("yes, push it", ANN, "$sent1", "$sent1");
+    case.fake.say(&[ev(yes.clone())]);
+    let got = case.bridge.expect_within("yes, push it", "thread", 15.0);
+    assert_eq!(
+        got["meta"],
+        json!({"sender": "ann", "human": "yes", "chat_id": "#main",
+               "message_id": yes["event_id"], "thread_root": "$sent1",
+               "thread_of": "tester: \"shall I push it?\"", "kind": "thread"}),
+        "{got}"
+    );
+    assert!(
+        !got["content"].as_str().unwrap().contains("Earlier"),
+        "{got}"
+    );
+    // The session answers in it: the fallback answers its latest message.
+    assert_eq!(
+        case.bridge.tool(
+            "reply",
+            json!({"chat_id": "#main", "text": "pushed", "thread": "$sent1"})
+        ),
+        "sent to #main (thread $sent1)"
+    );
+    let sent = case.fake.st().sent.last().unwrap().clone();
+    assert_eq!(
+        sent["m.relates_to"],
+        json!({"rel_type": "m.thread", "event_id": "$sent1", "is_falling_back": true,
+               "m.in_reply_to": {"event_id": yes["event_id"]}}),
+        "{sent}"
+    );
+    // Somebody else's thread, which the session joins by writing in it.
+    let root = said_with("deploy plan", BOT, None, json!({}));
+    let root_id = root["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(root)]);
+    // Known once a sync has brought it: the session's post started a
+    // conversation in the room, of which it is a part.
+    case.bridge
+        .expect_within("deploy plan", "conversation", 15.0);
+    case.bridge.tool(
+        "reply",
+        json!({"chat_id": "#main", "text": "looks fine", "thread": root_id}),
+    );
+    let later = in_thread("then let's go", ANN, &root_id, "$sent3");
+    case.fake.say(&[ev(later)]);
+    let got = case.bridge.expect_within("then let's go", "thread", 15.0);
+    assert_eq!(got["meta"]["thread_of"], "bot: \"deploy plan\"", "{got}");
+    // A reply to one of its messages, outside a thread.
+    let reply = said_with(
+        "which branch?",
+        ANN,
+        None,
+        json!({"m.relates_to": {"m.in_reply_to": {"event_id": "$sent1"}}}),
+    );
+    case.fake.say(&[ev(reply)]);
+    let got = case.bridge.expect_within("which branch?", "reply", 15.0);
+    assert_eq!(got["meta"]["in_reply_to"], "$sent1", "{got}");
+    assert_eq!(
+        got["meta"]["in_reply_to_of"], "tester: \"shall I push it?\"",
+        "{got}"
+    );
+    // The session answers that one with a reply of its own.
+    case.bridge.tool(
+        "reply",
+        json!({"chat_id": "#main", "text": "main", "reply_to": got["meta"]["message_id"]}),
+    );
+    let sent = case.fake.st().sent.last().unwrap().clone();
+    assert_eq!(
+        sent["m.relates_to"],
+        json!({"m.in_reply_to": {"event_id": got["meta"]["message_id"]}}),
+        "{sent}"
+    );
+    // Its own thread messages are not delivered to it.
+    case.fake
+        .say(&[ev(in_thread("mine", ME, "$sent1", "$sent2"))]);
+    case.bridge.nothing(2.0);
+    // The history shows which lines are in a thread.
+    let history = case.bridge.tool("room_history", json!({"limit": 10}));
+    assert!(
+        history.contains("<@ann> ↳$sent1 yes, push it")
+            && history.contains("<@tester> ↳$sent1 pushed"),
+        "{history}"
+    );
+}
+
+#[test]
+fn threads_from_before() {
+    // a thread the session started, or a message of its own, from before the
+    // bridge started (so not in its record) is still known as the
+    // session's: the homeserver is asked
+    let mut case = Case::new("threads_from_before");
+    let root = said_with("shall I cut the release?", ME, None, json!({}));
+    let root_id = root["event_id"].as_str().unwrap().to_string();
+    let earlier = said_with("the tag is v1", ME, None, json!({}));
+    let earlier_id = earlier["event_id"].as_str().unwrap().to_string();
+    case.fake.in_room(&root);
+    case.fake.in_room(&earlier);
+    case.start();
+    let yes = in_thread("yes, cut it", ANN, &root_id, &root_id);
+    case.fake.say(&[ev(yes.clone())]);
+    let got = case.bridge.expect_within("yes, cut it", "thread", 15.0);
+    assert_eq!(
+        got["meta"]["thread_of"], "tester: \"shall I cut the release?\"",
+        "{got}"
+    );
+    let reply = said_with(
+        "which commit?",
+        ANN,
+        None,
+        json!({"m.relates_to": {"m.in_reply_to": {"event_id": earlier_id}}}),
+    );
+    case.fake.say(&[ev(reply)]);
+    let got = case.bridge.expect_within("which commit?", "reply", 15.0);
+    assert_eq!(
+        got["meta"]["in_reply_to_of"], "tester: \"the tag is v1\"",
+        "{got}"
+    );
+    // Each was fetched once, and is known from then on.
+    let fetched = case.fake.st().fetched.clone();
+    assert_eq!(
+        fetched.iter().filter(|id| **id == root_id).count(),
+        1,
+        "{fetched:?}"
+    );
+    // Answering in the thread by naming a reply in it, the id a `thread`
+    // push gives: the post goes in that reply's thread, not on the reply.
+    case.fake.in_room(&yes);
+    assert_eq!(
+        case.bridge.tool(
+            "reply",
+            json!({"chat_id": "#main", "text": "cutting", "thread": yes["event_id"]})
+        ),
+        format!(
+            "sent to #main (thread {})",
+            &root_id[..root_id.len().min(9)]
+        )
+    );
+    let sent = case.fake.st().sent.last().unwrap().clone();
+    assert_eq!(sent["m.relates_to"]["event_id"], root_id.as_str(), "{sent}");
+}
+
+#[test]
+fn threads_of_others() {
+    // a thread the session isn't in goes to the digest, and is no
+    // conversation in the room
+    let mut case = Case::with(
+        "threads_of_others",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
+    case.start();
+    let root = said_with("release notes", BOT, None, json!({}));
+    let root_id = root["event_id"].as_str().unwrap().to_string();
+    let reply = in_thread("typo in line 3", ANN, &root_id, &root_id);
+    case.fake.say(&[ev(root), ev(reply.clone())]);
+    let digest = digest_with(&case.bridge, "typo", 15.0);
+    assert!(
+        digest.ends_with(&format!(
+            "#main {} <@ann> ↳{root_id} typo in line 3",
+            reply["event_id"].as_str().unwrap()
+        )),
+        "{digest}"
+    );
+    // A human's message in the room after it is not part of a conversation.
+    case.fake.say(&[ev(said("unrelated chatter"))]);
+    digest_with(&case.bridge, "unrelated chatter", 15.0);
+    case.bridge.nothing(2.0);
+}
+
+#[test]
+fn threads_named() {
+    // named in a thread for the first time, the session is in it from then
+    // on, and is given what was said in it before; not again
+    let mut case = Case::with(
+        "threads_named",
+        Setup {
+            env: &[("MATRIX_BRIDGE_THREAD_CONTEXT", "2")],
+            ..Setup::default()
+        },
+    );
+    case.start();
+    let root = said_with("flaky test in CI", BOT, None, json!({}));
+    let root_id = root["event_id"].as_str().unwrap().to_string();
+    let replies: Vec<Value> = ["first guess", "second guess", "third guess"]
+        .iter()
+        .map(|t| in_thread(t, ANN, &root_id, &root_id))
+        .collect();
+    let mut said_now = vec![ev(root)];
+    said_now.extend(replies.iter().cloned().map(ev));
+    case.fake.say(&said_now);
+    // Before it is named, nothing of the thread is pushed.
+    case.bridge.nothing(2.0);
+    case.fake.say(&[ev(in_thread(
+        "@tester can you look?",
+        ANN,
+        &root_id,
+        &root_id,
+    ))]);
+    let got = case.bridge.expect_within("can you look?", "mention", 15.0);
+    let content = got["content"].as_str().unwrap();
+    let short = |v: &Value| {
+        let id = v["event_id"].as_str().unwrap();
+        id.chars().take(9).collect::<String>()
+    };
+    assert!(
+        content.ends_with(&format!(
+            "Earlier in this thread:\n{} <bot> flaky test in CI\n{} <ann> second guess\n{} <ann> third guess",
+            root_id.chars().take(9).collect::<String>(),
+            short(&replies[1]),
+            short(&replies[2])
+        )),
+        "{content}"
+    );
+    assert_eq!(got["meta"]["thread_root"], root_id.as_str());
+    assert_eq!(case.fake.st().threads_asked, [(root_id.clone(), 3)]);
+    // From then on what is said in it is pushed, and named again it is given
+    // nothing of before.
+    case.fake
+        .say(&[ev(in_thread("it's the timeout", ANN, &root_id, &root_id))]);
+    let got = case
+        .bridge
+        .expect_within("it's the timeout", "thread", 15.0);
+    assert!(
+        !got["content"].as_str().unwrap().contains("Earlier"),
+        "{got}"
+    );
+    case.fake
+        .say(&[ev(in_thread("@tester agreed?", ANN, &root_id, &root_id))]);
+    let got = case.bridge.expect_within("agreed?", "mention", 15.0);
+    assert!(
+        !got["content"].as_str().unwrap().contains("Earlier"),
+        "{got}"
+    );
+    assert_eq!(case.fake.st().threads_asked.len(), 1);
+    // The whole thread, by its short id, oldest first.
+    let history = case.bridge.tool(
+        "room_history",
+        json!({"thread": root_id.chars().take(9).collect::<String>()}),
+    );
+    let texts: Vec<&str> = history
+        .lines()
+        .map(|l| l.split_once("> ").unwrap().1)
+        .collect();
+    let marked = |t: &str| format!("↳{} {t}", root_id.chars().take(9).collect::<String>());
+    assert_eq!(
+        texts,
+        [
+            "flaky test in CI".to_string(),
+            marked("first guess"),
+            marked("second guess"),
+            marked("third guess"),
+            marked("@tester can you look?"),
+            marked("it's the timeout"),
+            marked("@tester agreed?"),
+        ],
+        "{history}"
+    );
+    // At most its limit: the first message and the newest replies.
+    let history = case
+        .bridge
+        .tool("room_history", json!({"thread": root_id, "limit": 3}));
+    assert_eq!(history.lines().count(), 3, "{history}");
+    assert!(
+        history.lines().last().unwrap().ends_with("agreed?"),
+        "{history}"
+    );
+}
+
+#[test]
+fn threads_slow_server() {
+    // a thread whose replies the server is slow to give holds up what comes
+    // after it for a few seconds at most, and is delivered without them
+    let mut case = Case::new("threads_slow_server");
+    case.start();
+    case.fake.st().thread_wait = 30.0;
+    case.fake.st().event_wait = 30.0;
+    let begun = Instant::now();
+    case.fake.say(&[
+        ev(in_thread(
+            "@tester in a thread",
+            ANN,
+            "$unknown",
+            "$unknown",
+        )),
+        ev(mention("after the thread")),
+    ]);
+    let got = case.bridge.expect_within("in a thread", "mention", 15.0);
+    assert!(
+        !got["content"].as_str().unwrap().contains("Earlier"),
+        "{got}"
+    );
+    assert!(got["meta"].get("thread_of").is_none(), "{got}");
+    case.bridge
+        .expect_within("after the thread", "mention", 15.0);
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(12),
+        "held up for {:?}",
+        begun.elapsed()
+    );
+    assert!(
+        case.log().contains("can't fetch the thread of $unknown"),
+        "{}",
+        case.log()
+    );
+}
+
+#[test]
 fn reactions_digest() {
     // a reaction to somebody else's message goes to the digest, as other chatter does
     let mut case = Case::with(

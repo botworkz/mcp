@@ -332,6 +332,66 @@ impl Reaction {
     }
 }
 
+/// What a message says it belongs to: a thread, or another message it
+/// answers.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Relation {
+    /// It is in the thread of `root`. `in_reply_to` is the event it answers
+    /// within it; `falling_back` says that is only the thread's latest, given
+    /// for clients that know no threads, not one the sender chose.
+    Thread {
+        root: String,
+        in_reply_to: Option<String>,
+        falling_back: bool,
+    },
+    /// A reply to the message `to`, outside any thread.
+    Reply { to: String },
+}
+
+impl Relation {
+    /// The thread its message is in, if any.
+    pub fn thread(&self) -> Option<&str> {
+        match self {
+            Relation::Thread { root, .. } => Some(root),
+            Relation::Reply { .. } => None,
+        }
+    }
+
+    /// The message it answers: of a thread reply, what it answers within it,
+    /// fallback or not.
+    pub fn in_reply_to(&self) -> Option<&str> {
+        match self {
+            Relation::Thread { in_reply_to, .. } => in_reply_to.as_deref(),
+            Relation::Reply { to } => Some(to),
+        }
+    }
+
+    /// What the content of a message says it relates to, if that is a thread
+    /// or a reply and is said as it should be. Anything else, an edit
+    /// (`m.replace`) included, is nothing: the message is read for itself.
+    pub fn read(content: &Value) -> Option<Relation> {
+        let relates = content.get("m.relates_to")?.as_object()?;
+        let id = |v: Option<&Value>| {
+            v.and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= MAX_EVENT_ID)
+                .map(String::from)
+        };
+        let replied = relates
+            .get("m.in_reply_to")
+            .and_then(Value::as_object)
+            .and_then(|r| id(r.get("event_id")));
+        match relates.get("rel_type").and_then(Value::as_str) {
+            Some("m.thread") => Some(Relation::Thread {
+                root: id(relates.get("event_id"))?,
+                in_reply_to: replied,
+                falling_back: relates.get("is_falling_back").is_some_and(truthy),
+            }),
+            None => replied.map(|to| Relation::Reply { to }),
+            Some(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +399,73 @@ mod tests {
 
     fn raw(value: Value) -> Raw {
         serde_json::value::to_raw_value(&value).unwrap()
+    }
+
+    #[test]
+    fn what_a_message_relates_to() {
+        let of = |relates: Value| Relation::read(&json!({"body": "x", "m.relates_to": relates}));
+        assert_eq!(
+            of(json!({"rel_type": "m.thread", "event_id": "$root",
+                      "is_falling_back": true, "m.in_reply_to": {"event_id": "$last"}})),
+            Some(Relation::Thread {
+                root: "$root".into(),
+                in_reply_to: Some("$last".into()),
+                falling_back: true
+            })
+        );
+        assert_eq!(
+            of(json!({"rel_type": "m.thread", "event_id": "$root"})),
+            Some(Relation::Thread {
+                root: "$root".into(),
+                in_reply_to: None,
+                falling_back: false
+            })
+        );
+        assert_eq!(
+            of(json!({"m.in_reply_to": {"event_id": "$q"}})),
+            Some(Relation::Reply { to: "$q".into() })
+        );
+        let thread = of(json!({"rel_type": "m.thread", "event_id": "$r",
+                               "m.in_reply_to": {"event_id": "$q"}}))
+        .unwrap();
+        assert_eq!(
+            (thread.thread(), thread.in_reply_to()),
+            (Some("$r"), Some("$q"))
+        );
+        let reply = of(json!({"m.in_reply_to": {"event_id": "$q"}})).unwrap();
+        assert_eq!((reply.thread(), reply.in_reply_to()), (None, Some("$q")));
+        let long = "$".repeat(MAX_EVENT_ID + 1);
+        for nothing in [
+            json!(null),
+            json!(5),
+            json!("$root"),
+            json!({}),
+            json!({"rel_type": "m.thread"}),
+            json!({"rel_type": "m.thread", "event_id": 5}),
+            json!({"rel_type": "m.thread", "event_id": ""}),
+            json!({"rel_type": "m.thread", "event_id": long}),
+            json!({"rel_type": "m.replace", "event_id": "$e",
+                   "m.in_reply_to": {"event_id": "$q"}}),
+            json!({"rel_type": "m.annotation", "event_id": "$e", "key": "x"}),
+            json!({"rel_type": 5, "event_id": "$e"}),
+            json!({"m.in_reply_to": "$q"}),
+            json!({"m.in_reply_to": {"event_id": 5}}),
+            json!({"m.in_reply_to": {"event_id": ""}}),
+        ] {
+            assert_eq!(of(nothing.clone()), None, "{nothing}");
+        }
+        // A thread reply with a reply that is not one is still in the thread.
+        assert_eq!(
+            of(json!({"rel_type": "m.thread", "event_id": "$r",
+                      "m.in_reply_to": {"event_id": 5}})),
+            Some(Relation::Thread {
+                root: "$r".into(),
+                in_reply_to: None,
+                falling_back: false
+            })
+        );
+        assert_eq!(Relation::read(&json!({"body": "x"})), None);
+        assert_eq!(Relation::read(&json!(5)), None);
     }
 
     #[test]

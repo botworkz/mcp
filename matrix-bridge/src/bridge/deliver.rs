@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, json};
 
 use super::out::{digest_meta, guarded, is_late, one_line, push, sent_at};
-use super::router::Route;
+use super::record::short_id;
+use super::router::{Related, Route};
 use super::{Bridge, media};
 use crate::config::{bare, short};
 use crate::error::{Error, log_err};
-use crate::events::{self, Event, Message, Reaction, State};
+use crate::events::{self, Event, Message, Reaction, Relation, State};
 use crate::format;
 use crate::matrix::Client;
 
@@ -237,10 +238,18 @@ impl Bridge {
     ) -> Result<(), Error> {
         let cfg = &self.cfg;
         let sender = event.sender.clone().unwrap_or_default();
+        let relation = Relation::read(&event.content);
+        let thread = relation.as_ref().and_then(Relation::thread);
         if sender == client.me {
-            // Not delivered, but known: a reaction to it is to the account.
+            // Not delivered, but known: a reaction to it is to the account,
+            // and so is what is said in a thread it wrote in.
             if let (Some(id), Ok(msg)) = (&event.event_id, Message::read(&event.content)) {
-                self.st().record.remember(id, room_id, &sender, &said(&msg));
+                let mut st = self.st();
+                st.record.remember(id, room_id, &sender, &said(&msg));
+                if let Some(root) = thread {
+                    st.router.join_thread(root);
+                    st.router.in_thread(root, id);
+                }
             }
             return Ok(());
         }
@@ -250,28 +259,89 @@ impl Bridge {
             return Ok(());
         }
         let msg = Message::read(&event.content).map_err(Error::Other)?;
+        if let (Some(root), Some(id)) = (thread, &event.event_id) {
+            self.st().router.in_thread(root, id);
+        }
         if replay {
             // Not fetched: nobody is shown a message from before the start.
-            self.record(room_id, &sender, &said(&msg), Some(event));
+            self.record(room_id, &sender, &said(&msg), Some(event), thread);
             return Ok(());
         }
         let text = match msg.media() {
             Some(kind) => media::save(client, cfg, kind, &msg).await,
             None => msg.body.clone(),
         };
-        self.record(room_id, &sender, &text, Some(event));
+        self.record(room_id, &sender, &text, Some(event), thread);
         let human = cfg.is_human(&sender);
         let ts = event.origin_server_ts;
-        let (chat, route) = {
+        // What it answers, if the sender chose it: a thread's fallback is
+        // only its latest message.
+        let answers = match &relation {
+            Some(Relation::Thread {
+                in_reply_to: Some(to),
+                falling_back: false,
+                ..
+            })
+            | Some(Relation::Reply { to }) => Some(to.as_str()),
+            _ => None,
+        };
+        // Whose its thread's root and what it answers are, from the record,
+        // or else from the homeserver: one from before the bridge last
+        // started is not in the record. Fetched at once (each is then
+        // remembered), so a slow server holds it up only once.
+        let reply_to = relation.as_ref().and_then(Relation::in_reply_to);
+        let known = |id: &str| self.st().record.said(id).is_some();
+        let root_unknown = thread.filter(|id| !known(id));
+        let reply_unknown = reply_to.filter(|id| !known(id));
+        let reply_unknown = reply_unknown.filter(|id| Some(*id) != root_unknown);
+        tokio::join!(
+            async {
+                if let Some(id) = root_unknown {
+                    self.fetch_said(client, room_id, id).await;
+                }
+            },
+            async {
+                if let Some(id) = reply_unknown {
+                    self.fetch_said(client, room_id, id).await;
+                }
+            },
+        );
+        let (chat, route, joined_now) = {
             let mut st = self.st();
             let chat = st.rooms.name(room_id);
             let direct = st.rooms.direct.contains_key(room_id);
-            let route = st.router.route(&client.me, room_id, &sender, direct, &msg);
+            let mine = |id: Option<&str>| {
+                id.and_then(|id| st.record.said(id))
+                    .is_some_and(|(by, _)| by == client.me)
+            };
+            let related = Related {
+                thread,
+                root_mine: mine(thread),
+                reply_mine: mine(reply_to),
+            };
+            let was_in = thread.is_some_and(|root| st.router.joined(root));
+            let route = st
+                .router
+                .route_related(&client.me, room_id, &sender, direct, &msg, related);
+            let joined_now = !was_in
+                && related.thread.is_some_and(|root| st.router.joined(root))
+                && matches!(
+                    route,
+                    Route::Push {
+                        kind: "mention",
+                        ..
+                    }
+                );
             if route == Route::Digest {
-                st.record
-                    .for_digest(&chat, short(&sender), &text, event.event_id.as_deref(), ts);
+                st.record.for_digest(
+                    &chat,
+                    short(&sender),
+                    &super::record::in_thread(thread, &text),
+                    event.event_id.as_deref(),
+                    ts,
+                );
             }
-            (chat, route)
+            (chat, route, joined_now)
         };
         let Route::Push { kind, wants_reply } = route else {
             return Ok(());
@@ -282,6 +352,51 @@ impl Bridge {
         meta.insert("chat_id".into(), json!(chat));
         if let Some(id) = &event.event_id {
             meta.insert("message_id".into(), json!(id));
+        }
+        let mut text = text;
+        // What it answers, and, named in a thread for the first time, what
+        // was said in it before, as far as each can be had in a few seconds.
+        // They are fetched at once, so that a slow server holds it up only
+        // once.
+        let root_about = async {
+            match thread {
+                Some(root) => self.about(client, room_id, root).await,
+                None => None,
+            }
+        };
+        let before = async {
+            match (thread, joined_now) {
+                (Some(root), true) => self.thread_before(client, room_id, root, event).await,
+                _ => None,
+            }
+        };
+        let reply_about = async {
+            match answers {
+                Some(to) => self.about(client, room_id, to).await,
+                None => None,
+            }
+        };
+        let (about, before, reply_about) = tokio::join!(root_about, before, reply_about);
+        if let Some(root) = thread {
+            meta.insert("thread_root".into(), json!(root));
+            if let Some(about) = &about {
+                meta.insert("thread_of".into(), json!(about));
+            }
+            if let Some(mut lines) = before {
+                let first = self.st().record.said(root);
+                if let Some((by, quote)) = first {
+                    lines.insert(0, thread_line(root, &by, &quote));
+                }
+                if !lines.is_empty() {
+                    text = format!("{text}\n\nEarlier in this thread:\n{}", lines.join("\n"));
+                }
+            }
+        }
+        if let Some(to) = answers {
+            meta.insert("in_reply_to".into(), json!(to));
+            if let Some(about) = reply_about {
+                meta.insert("in_reply_to_of".into(), json!(about));
+            }
         }
         if late || is_late(ts, cfg.late) {
             // It was sent while the bridge was down, or couldn't reach the
@@ -297,9 +412,61 @@ impl Bridge {
             }
         }
         if wants_reply {
-            self.expect_reply(room_id, &sender);
+            self.expect_reply(room_id, &sender, thread);
         }
         Ok(())
+    }
+
+    /// Whose the message `id` is and the start of it, as a line: `ann:
+    /// "the start"`. Fetched if it isn't known; nothing if it can't be had.
+    async fn about(&self, client: &Client, room_id: &str, id: &str) -> Option<String> {
+        let known = self.st().record.said(id);
+        let (by, quote) = match known {
+            Some(known) => known,
+            None => self.fetch_said(client, room_id, id).await?,
+        };
+        let by = if by.is_empty() { "?" } else { bare(&by) };
+        Some(format!("{by}: \"{quote}\""))
+    }
+
+    /// The last few replies in the thread of `root` before `event`, a line
+    /// each, oldest first. Nothing if they can't be had in a few seconds.
+    async fn thread_before(
+        &self,
+        client: &Client,
+        room_id: &str,
+        root: &str,
+        event: &Event,
+    ) -> Option<Vec<String>> {
+        let want = self.cfg.thread_context;
+        if want == 0 {
+            return None;
+        }
+        let replies = match client.thread(room_id, root, want + 1).await {
+            Ok(replies) => replies,
+            Err(e) => {
+                log_err(format!(
+                    "can't fetch the thread of {root} in {}: {e}",
+                    self.room_name(room_id)
+                ));
+                return None;
+            }
+        };
+        let mut lines: Vec<String> = replies
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<Event>(v).ok())
+            .filter(|e| e.is("m.room.message") && e.event_id != event.event_id)
+            .take(want)
+            .filter_map(|e| {
+                let id = e.event_id.clone()?;
+                let by = e.sender.clone().unwrap_or_default();
+                let text = said(&Message::read(&e.content).ok()?);
+                self.st().record.remember(&id, room_id, &by, &text);
+                Some(thread_line(&id, &by, &text))
+            })
+            .collect();
+        lines.reverse();
+        Some(lines)
     }
 
     /// Whether an event was dealt with already.
@@ -347,7 +514,7 @@ impl Bridge {
             None => (None, None),
         };
         let text = format::reacted(&reaction.key, to.map(bare), quote);
-        self.record(room_id, &sender, &text, Some(event));
+        self.record(room_id, &sender, &text, Some(event), None);
         if replay {
             return Ok(());
         }
@@ -395,7 +562,7 @@ impl Bridge {
     /// Who sent an event the bridge doesn't know (a full id, or none if it
     /// doesn't say), and the start of what it says if it is a message, as
     /// the homeserver has it. If it can't be had, that is said, and it is
-    /// nothing: a reaction to it is delivered without.
+    /// nothing: a reaction or reply to it is delivered without.
     async fn fetch_said(
         &self,
         client: &Client,
@@ -409,7 +576,7 @@ impl Bridge {
             Ok(event) => event,
             Err(e) => {
                 log_err(format!(
-                    "can't fetch {event_id} in {}, which was reacted to: {e}",
+                    "can't fetch {event_id} in {}, which was reacted or replied to: {e}",
                     self.room_name(room_id)
                 ));
                 return None;
@@ -428,18 +595,20 @@ impl Bridge {
 
     /// A message waits on an answer: if the session posts nothing in a while,
     /// a "busy" note is posted for it.
-    fn expect_reply(self: &Arc<Self>, room_id: &str, sender: &str) {
+    /// One said in a thread is answered in it.
+    fn expect_reply(self: &Arc<Self>, room_id: &str, sender: &str, thread: Option<&str>) {
         let mut st = self.st();
         if self.passive || self.cfg.ack <= 0 || !st.ack.due() {
             return;
         }
         let (bridge, room_id, sender) = (self.clone(), room_id.to_string(), sender.to_string());
+        let thread = thread.map(String::from);
         st.ack.started(tokio::spawn(async move {
-            bridge.auto_ack(&room_id, sender).await
+            bridge.auto_ack(&room_id, sender, thread).await
         }));
     }
 
-    async fn auto_ack(&self, room_id: &str, sender: String) {
+    async fn auto_ack(&self, room_id: &str, sender: String, thread: Option<String>) {
         tokio::time::sleep(Duration::from_secs(self.cfg.ack as u64)).await;
         let text = format!(
             "[auto] {} is busy; your message is queued and it will answer when it can.",
@@ -448,15 +617,30 @@ impl Bridge {
         let Some(client) = self.st().client.clone() else {
             return;
         };
-        match client.send_text(&self.cfg, room_id, &text, &[sender]).await {
+        let relates = thread.as_deref().map(|root| self.in_thread_of(root, None));
+        match client
+            .send_text(&self.cfg, room_id, &text, &[sender], relates.as_ref())
+            .await
+        {
             Ok(id) => {
                 // Only a note that was posted stands in the way of the next.
                 self.st().ack.posted();
-                self.record_mine(room_id, &client.me, &text, &id);
+                self.record_mine(room_id, &client.me, &text, &id, thread.as_deref());
             }
             Err(e) => log_err(format!("auto-ack failed: {e}")),
         }
     }
+}
+
+/// A message of a thread as a line of what came before: its id's short form,
+/// who said it, and the start of it.
+fn thread_line(id: &str, by: &str, text: &str) -> String {
+    let by = if by.is_empty() { "?" } else { bare(by) };
+    format!(
+        "{} <{by}> {}",
+        short_id(id),
+        crate::format::start_of(text, crate::format::QUOTE)
+    )
 }
 
 /// Whether an event is one that is delivered: a message or a reaction.
