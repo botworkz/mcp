@@ -472,12 +472,23 @@ impl Config {
         }
     }
 
+    /// `say`'s socket: one per account on each server, so a slot may run a bridge for
+    /// each of two servers side by side.
     pub fn socket(&self) -> PathBuf {
-        self.runtime.join(format!("{APP}-{}.sock", self.nick))
+        self.runtime.join(self.per_account("sock"))
     }
 
+    /// Held by the bridge which delivers for this account on this server.
     pub fn lock(&self) -> PathBuf {
-        self.runtime.join(format!("{APP}-{}.lock", self.nick))
+        self.runtime.join(self.per_account("lock"))
+    }
+
+    fn per_account(&self, ext: &str) -> String {
+        if self.server_name.is_empty() {
+            format!("{APP}-{}.{ext}", self.nick)
+        } else {
+            format!("{APP}-{}@{}.{ext}", self.nick, self.server_name)
+        }
     }
 }
 
@@ -588,11 +599,11 @@ mod tests {
         assert_eq!(c.tools["reply"].params["chat_id"], "where");
         assert_eq!(
             c.socket(),
-            Path::new("/home/x/.cache").join(format!("{APP}-slot.sock"))
+            Path::new("/home/x/.cache").join(format!("{APP}-slot@{}.sock", c.server_name))
         );
         assert_eq!(
             c.lock(),
-            Path::new("/home/x/.cache").join(format!("{APP}-slot.lock"))
+            Path::new("/home/x/.cache").join(format!("{APP}-slot@{}.lock", c.server_name))
         );
     }
 
@@ -642,8 +653,19 @@ mod tests {
         assert_eq!(c.runtime, Path::new("/run/x"));
         assert_eq!(
             c.socket(),
-            Path::new("/run/x").join(format!("{APP}-slot.sock"))
+            Path::new("/run/x").join(format!("{APP}-slot@env.example.sock"))
         );
+        // Another server, the same account: a lock and a socket of its own.
+        let other = load(
+            FILE,
+            &[
+                ("MATRIX_BRIDGE_SERVER", "other.example"),
+                ("MATRIX_BRIDGE_NICK", "slot"),
+            ],
+        )
+        .unwrap();
+        assert_ne!(other.lock(), c.lock());
+        assert_ne!(other.socket(), c.socket());
         // Without a role that names bots, the variable for them says nothing.
         assert!(c.bots.is_none());
     }

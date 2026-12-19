@@ -446,10 +446,17 @@ pub async fn serve(cfg: Arc<Config>) {
             Ok(file) => {
                 if file.try_lock().is_err() {
                     passive = true;
-                    log_err(format!(
-                        "another bridge owns delivery for {} - running passive",
-                        cfg.nick
-                    ));
+                    // To stderr as well as the log: a bridge which pushes nothing is
+                    // otherwise silent, and this is why.
+                    let why = format!(
+                        "another bridge holds {} and delivers for {} on {}: this one runs \
+                         passive (its tools work, it pushes nothing)",
+                        cfg.lock().display(),
+                        cfg.nick,
+                        cfg.server_name
+                    );
+                    eprintln!("matrix-bridge: {why}");
+                    log_err(why);
                 }
                 _lock = Some(file);
             }
