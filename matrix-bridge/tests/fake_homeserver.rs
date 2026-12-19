@@ -1282,15 +1282,18 @@ fn skipped_slow() {
 fn skipped_passive() {
     // a bridge that leaves delivery to another looks for nothing that was passed over
     let mut case = Case::new("skipped_passive");
-    let lock =
-        std::fs::File::create(case.home().join(format!("matrix-bridge-{SLOT}.lock"))).unwrap();
+    let lock = std::fs::File::create(
+        case.home()
+            .join(format!("matrix-bridge-{SLOT}@{SERVER}.lock")),
+    )
+    .unwrap();
     lock.lock().unwrap();
     case.start();
     case.fake.say(&[ev(mention("the one before"))]);
     case.fake.skip(&[mention("passed over")]);
     case.fake.say(&[ev(mention("the one after"))]);
     case.bridge.nothing(8.0);
-    assert!(case.log().contains("running passive"), "{}", case.log());
+    assert!(case.log().contains("runs passive"), "{}", case.log());
     assert_eq!(case.fake.st().history_asked, 0);
     assert!(
         !case

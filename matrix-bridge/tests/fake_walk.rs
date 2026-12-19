@@ -597,7 +597,9 @@ fn check_say(f: &mut Fixture) {
     let commons = walk.commons.clone();
     let name = walk.user.clone();
     let private = walk.private.clone();
-    let sock = walk.home().join(format!("matrix-bridge-{SLOT}.sock"));
+    let sock = walk
+        .home()
+        .join(format!("matrix-bridge-{SLOT}@{}.sock", walk.server_name));
     assert_eq!(mode(&sock), 0o600, "others can post through the bridge");
     assert_eq!(
         walk.run(&["say", "from", "a", "shell"], &[], None, 0),
@@ -1102,7 +1104,7 @@ fn check_passive(f: &mut Fixture) {
         format!("sent to {commons}")
     );
     assert_eq!(user.last_body(park, &walk.slot_id), "from the second");
-    assert!(second.log_text().contains("running passive"));
+    assert!(second.log_text().contains("runs passive"));
     // A passive bridge joins a room it is invited to, and doesn't say so:
     // with the first one away, so that only the second can take it up.
     walk.bridge.stop();
