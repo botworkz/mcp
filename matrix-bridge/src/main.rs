@@ -27,7 +27,7 @@ Usage:
   {APP} login NAME PASSWORD        save credentials for NAME
   {APP} setup [NAME]               create the rooms of the config (as the user)
   {APP} mcp                        MCP channel server (stdio)
-  {APP} say [-t TARGET] [-f FILE] [TEXT...]
+  {APP} say [-t TARGET] [-f FILE] [--] [TEXT...]
                                            post text (or stdin), or an image
   {APP} log                        follow every room, append to a log
 
