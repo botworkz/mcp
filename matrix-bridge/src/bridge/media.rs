@@ -117,7 +117,7 @@ mod tests {
     }
 
     fn message(content: Value) -> Message {
-        Message::read(&content).unwrap()
+        Message::read(&content, "test").unwrap()
     }
 
     #[test]

@@ -438,6 +438,9 @@ fn handle(shared: &Shared, r: &Request) -> Reply {
                     return internal_error();
                 }
             }
+            if path == "/_matrix/media/v3/upload" {
+                return Reply::json(200, &json!({"content_uri": "mxc://fake/upload"}));
+            }
             if path.contains("/join/") {
                 return Reply::json(200, &json!({"room_id": ROOM}));
             }

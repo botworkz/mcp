@@ -54,6 +54,8 @@ struct State_ {
     joined: HashSet<String>,
     /// Rooms joined by invitation, until their first messages.
     invited: HashSet<String>,
+    /// Encrypted rooms of which it was said that they can't be read.
+    told_encrypted: HashSet<String>,
     router: Router,
     record: Record,
     ack: Ack,
@@ -100,6 +102,7 @@ impl Bridge {
                 rooms: Rooms::default(),
                 joined: HashSet::new(),
                 invited: HashSet::new(),
+                told_encrypted: HashSet::new(),
                 router: Router::new(cfg.clone()),
                 record: Record::default(),
                 ack: Ack::default(),

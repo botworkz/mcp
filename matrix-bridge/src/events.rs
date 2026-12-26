@@ -186,6 +186,8 @@ impl Event {
                 user: self.state_key.clone()?,
                 direct: self.content.get("is_direct").is_some_and(truthy),
             })),
+            // The room's state says it, and so does a message that is.
+            "m.room.encryption" | "m.room.encrypted" => Some(State::Encrypted),
             _ => None,
         }
     }
@@ -195,6 +197,8 @@ pub enum State {
     Alias(String),
     Name(String),
     Member(Member),
+    /// The room is encrypted: what is said there can't be read.
+    Encrypted,
 }
 
 pub struct Member {
@@ -214,6 +218,23 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
+/// The key a bridge's own automatic lines carry in their content, with what
+/// they are as its value ("busy"). A bridge never pushes such a line to its
+/// session: it is for the room's people to see, and for the digest and
+/// room_history. `mark` is the config's (`bridge.mark`), here and below:
+/// bridges know each other's lines when it is the same for all of them.
+pub fn auto_key(mark: &str) -> String {
+    format!("{mark}.auto")
+}
+
+/// The key of a line in a room that points to a message in a thread (a
+/// reply posted "also to the channel"), with the thread's root under "root"
+/// and the message under "event". A bridge whose account is in that thread
+/// had the message itself, and keeps the pointer for the digest.
+pub fn pointer_key(mark: &str) -> String {
+    format!("{mark}.thread")
+}
+
 /// The content of an `m.room.message`: of an edit, what it was changed to.
 #[derive(Debug)]
 pub struct Message {
@@ -224,6 +245,10 @@ pub struct Message {
     /// Whatever is there, if anything is: it need not be an address.
     pub url: Option<Value>,
     mentions: Option<Value>,
+    /// What automatic line it is, if a bridge made it (`auto_key`).
+    pub auto: Option<String>,
+    /// The root of the thread it points to, if it is a pointer (`pointer_key`).
+    pub pointer: Option<String>,
 }
 
 pub struct Mentions {
@@ -232,7 +257,7 @@ pub struct Mentions {
 }
 
 impl Message {
-    pub fn read(content: &Value) -> Result<Message, String> {
+    pub fn read(content: &Value, mark: &str) -> Result<Message, String> {
         let outer = content.as_object().ok_or("its content is not an object")?;
         let inner: &Map<String, Value> = match outer.get("m.new_content") {
             Some(new) => new
@@ -248,6 +273,15 @@ impl Message {
             url: inner.get("url").cloned(),
             // Who an edit mentions is said outside what it was changed to.
             mentions: outer.get("m.mentions").cloned(),
+            auto: outer
+                .get(&auto_key(mark))
+                .and_then(Value::as_str)
+                .map(String::from),
+            pointer: outer
+                .get(&pointer_key(mark))
+                .and_then(|p| p.get("root"))
+                .and_then(Value::as_str)
+                .map(String::from),
         })
     }
 
@@ -470,10 +504,13 @@ mod tests {
 
     #[test]
     fn a_message_that_is_not_made_as_it_should_be() {
-        assert!(Message::read(&json!(5)).is_err());
-        assert!(Message::read(&json!({"body": "x", "m.new_content": 5})).is_err());
-        let m = Message::read(&json!({"body": ["x"], "msgtype": "m.image", "url": 5,
-                                      "filename": ["x"], "m.mentions": 5}))
+        assert!(Message::read(&json!(5), "test").is_err());
+        assert!(Message::read(&json!({"body": "x", "m.new_content": 5}), "test").is_err());
+        let m = Message::read(
+            &json!({"body": ["x"], "msgtype": "m.image", "url": 5,
+                                      "filename": ["x"], "m.mentions": 5}),
+            "test",
+        )
         .unwrap();
         assert_eq!(m.body, "");
         assert_eq!(m.filename, None);
@@ -483,7 +520,7 @@ mod tests {
     #[test]
     fn mentions_that_are_said_wrongly_are_none() {
         let of = |mentions: Value| {
-            let m = Message::read(&json!({"body": "x", "m.mentions": mentions}))
+            let m = Message::read(&json!({"body": "x", "m.mentions": mentions}), "test")
                 .unwrap()
                 .mentions();
             (m.user_ids, m.room)
@@ -507,15 +544,20 @@ mod tests {
             of(json!({"user_ids": ["@a:b", 5, null, ["@c:d"]]})),
             (vec!["@a:b".to_string()], false)
         );
-        let absent = Message::read(&json!({"body": "x"})).unwrap().mentions();
+        let absent = Message::read(&json!({"body": "x"}), "test")
+            .unwrap()
+            .mentions();
         assert!(absent.user_ids.is_empty() && !absent.room);
     }
 
     #[test]
     fn an_edit() {
-        let m = Message::read(&json!({
+        let m = Message::read(
+            &json!({
             "body": "* new", "m.mentions": {"user_ids": ["@a:b"], "room": true},
-            "m.new_content": {"body": "new", "msgtype": "m.text", "m.mentions": 5}}))
+            "m.new_content": {"body": "new", "msgtype": "m.text", "m.mentions": 5}}),
+            "test",
+        )
         .unwrap();
         assert_eq!(m.body, "new");
         let mentions = m.mentions();

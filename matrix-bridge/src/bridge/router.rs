@@ -187,6 +187,19 @@ impl Router {
         related: Related,
     ) -> Route {
         let human = self.cfg.is_human(sender);
+        // A bridge's automatic line, such as "busy", is for people and the
+        // digest, never a push. Nor does it join a thread or start a
+        // conversation. Only a bridge's account makes one: from a human's,
+        // the marker is no reason to keep a message from the session.
+        if msg.auto.is_some() && !human {
+            return Route::Digest;
+        }
+        // A bridge's pointer to a message of a thread the account is in: it
+        // had the message itself. As with "busy", only a bridge's account
+        // makes one.
+        if !human && msg.pointer.as_deref().is_some_and(|root| self.joined(root)) {
+            return Route::Digest;
+        }
         if let Some(root) = related.thread {
             let mentions = msg.mentions();
             let named = self.named_me(me, msg, &mentions);
@@ -199,7 +212,10 @@ impl Router {
             } else if self.mentions_me(me, msg, &mentions, human) {
                 ("mention", human && named)
             } else if self.joined(root) || related.reply_mine {
-                ("thread", human)
+                // Heard, but the "busy" note waits only on what addresses
+                // the account: a line in a thread it is in is not that,
+                // unless it answers one of its own.
+                ("thread", human && related.reply_mine)
             } else {
                 return Route::Digest;
             };
@@ -328,7 +344,7 @@ pub(super) mod tests {
     }
 
     fn said(body: &str) -> Message {
-        Message::read(&json!({"msgtype": "m.text", "body": body})).unwrap()
+        Message::read(&json!({"msgtype": "m.text", "body": body}), "test").unwrap()
     }
 
     const ME: &str = "@me:s";
@@ -386,6 +402,98 @@ pub(super) mod tests {
         assert_eq!(
             b.route(ME, "!b", "@ann:s", false, &said("@room hi")),
             push("mention", false)
+        );
+    }
+
+    #[test]
+    fn a_pointer_to_a_thread_it_is_in_is_for_the_digest() {
+        let pointer = |root: &str| {
+            Message::read(
+                &json!({
+                    "msgtype": "m.text", "body": "@me ↳ in a thread: done",
+                    "m.mentions": {"user_ids": [ME]},
+                    "test.thread": {"root": root, "event": "$e"},
+                }),
+                "test",
+            )
+            .unwrap()
+        };
+        let mut r = router(&[]);
+        r.join_thread("$in");
+        assert_eq!(
+            r.route(ME, "!a", "@bot:s", false, &pointer("$in")),
+            Route::Digest
+        );
+        // One it isn't in is routed as any line of the room.
+        assert_eq!(
+            r.route(ME, "!a", "@bot:s", false, &pointer("$out")),
+            push("mention", false)
+        );
+        // From a human's account the marker counts for nothing.
+        assert_eq!(
+            r.route(ME, "!a", "@ann:s", false, &pointer("$in")),
+            push("mention", true)
+        );
+    }
+
+    #[test]
+    fn a_bridges_automatic_line_is_never_pushed() {
+        let auto = |body: &str| {
+            Message::read(
+                &json!({
+                    "msgtype": "m.notice", "body": body, "m.mentions": {"user_ids": [ME]},
+                    "test.auto": "busy",
+                }),
+                "test",
+            )
+            .unwrap()
+        };
+        // From a bridge (a bot's account): not when it names the account,
+        // comes directly, is in a conversation, or is in a thread the account
+        // is in; and it starts no conversation and joins no thread.
+        let mut r = router(&[]);
+        assert_eq!(
+            r.route(ME, "!a", "@bot:s", false, &auto("@me busy")),
+            Route::Digest
+        );
+        assert_eq!(
+            r.route(ME, "!dm", "@bot:s", true, &auto("busy")),
+            Route::Digest
+        );
+        r.engage("!b");
+        assert_eq!(
+            r.route(ME, "!b", "@bot:s", false, &auto("busy")),
+            Route::Digest
+        );
+        let thread = related(Some("$t"), true, false);
+        assert_eq!(
+            r.route_related(ME, "!b", "@bot:s", false, &auto("@me busy"), thread),
+            Route::Digest
+        );
+        assert!(!r.engaged("!a"));
+        // A bot a role names, otherwise pushed without a limit, is no exception;
+        // without the marker the same is pushed.
+        let mut named = router(&[
+            ("MATRIX_BRIDGE_ROLE", "keeper"),
+            ("MATRIX_BRIDGE_BOTS", "pal"),
+        ]);
+        assert_eq!(
+            named.route(ME, "!a", "@pal:s", false, &auto("@me busy")),
+            Route::Digest
+        );
+        assert_eq!(
+            named.route(ME, "!a", "@pal:s", false, &said("@me busy")),
+            push("mention", false)
+        );
+        // From a human's account the marker counts for nothing.
+        let mut h = router(&[]);
+        assert_eq!(
+            h.route(ME, "!a", "@ann:s", false, &auto("@me busy")),
+            push("mention", true)
+        );
+        assert_eq!(
+            h.route(ME, "!dm", "@ann:s", true, &auto("busy")),
+            push("direct", true)
         );
     }
 
@@ -496,13 +604,15 @@ pub(super) mod tests {
             json!({"user_ids": ME}),
             json!({"user_ids": 5}),
         ] {
-            let named = Message::read(&json!({"body": "me: hi", "m.mentions": wrong})).unwrap();
+            let named =
+                Message::read(&json!({"body": "me: hi", "m.mentions": wrong}), "test").unwrap();
             assert_eq!(
                 b.route(ME, "!a", "@ann:s", false, &named),
                 push("mention", false),
                 "{wrong}"
             );
-            let unnamed = Message::read(&json!({"body": "hi", "m.mentions": wrong})).unwrap();
+            let unnamed =
+                Message::read(&json!({"body": "hi", "m.mentions": wrong}), "test").unwrap();
             assert_eq!(
                 b.route(ME, "!b", "@ann:s", false, &unnamed),
                 Route::Digest,
@@ -626,8 +736,8 @@ pub(super) mod tests {
             b.route_related(ME, "!a", "@ann:s", false, &said("hi"), thread("$t")),
             Route::Digest
         );
-        // One it started: pushed, waiting on an answer from a human, and it
-        // is in it from then on.
+        // One it started: pushed, and it is in it from then on. A line there
+        // that doesn't address it waits on no answer: no "busy" note
         assert_eq!(
             b.route_related(
                 ME,
@@ -637,12 +747,12 @@ pub(super) mod tests {
                 &said("hi"),
                 related(Some("$mine"), true, false)
             ),
-            push("thread", true)
+            push("thread", false)
         );
         assert!(b.joined("$mine"));
         assert_eq!(
             b.route_related(ME, "!b", "@ann:s", false, &said("more"), thread("$mine")),
-            push("thread", true)
+            push("thread", false)
         );
         // Nothing said in a thread is a conversation in the room.
         assert!(!b.engaged("!b"));
@@ -667,7 +777,20 @@ pub(super) mod tests {
                 &said("and this"),
                 thread("$named")
             ),
-            push("thread", true)
+            push("thread", false)
+        );
+        // A line there for somebody else, in a thread the account is in:
+        // heard, and no "busy" note for it.
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("@other your turn"),
+                thread("$named")
+            ),
+            push("thread", false)
         );
         assert!(!b.engaged("!b"));
         // @room in a thread is heard, but doesn't put it in the thread.

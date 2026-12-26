@@ -54,6 +54,7 @@ user = "ann"
 {people}
 [bridge]
 channel = "test/channel"
+mark = "test.mark"
 default_room = "#main"
 max_media = {MAX_MEDIA}
 max_push = {MAX_PUSH}
@@ -1570,6 +1571,20 @@ fn threads() {
         json!({"m.in_reply_to": {"event_id": got["meta"]["message_id"]}}),
         "{sent}"
     );
+    // An image goes in a thread as a reply does, and keeps to it.
+    let png = case.home().join("candidate.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+    assert_eq!(
+        case.bridge.tool(
+            "post_image",
+            json!({"chat_id": "#main", "path": png, "caption": "candidate A", "thread": "$sent1"})
+        ),
+        "posted candidate.png to #main (thread $sent1)"
+    );
+    let sent = case.fake.st().sent.last().unwrap().clone();
+    assert_eq!(sent["msgtype"], "m.image", "{sent}");
+    assert_eq!(sent["m.relates_to"]["rel_type"], "m.thread", "{sent}");
+    assert_eq!(sent["m.relates_to"]["event_id"], "$sent1", "{sent}");
     // Its own thread messages are not delivered to it.
     case.fake
         .say(&[ev(in_thread("mine", ME, "$sent1", "$sent2"))]);
@@ -1581,6 +1596,92 @@ fn threads() {
             && history.contains("<@tester> ↳$sent1 pushed"),
         "{history}"
     );
+}
+
+#[test]
+fn also_channel() {
+    // a post in a thread can also be pointed to in the room; a bridge in the
+    // thread keeps such a pointer for the digest, as it had the post itself
+    let mut case = Case::new("also_channel");
+    case.start();
+    case.bridge.tool(
+        "reply",
+        json!({"chat_id": "#main", "text": "shall I push it?"}),
+    );
+    case.fake
+        .say(&[ev(in_thread("yes, push it", ANN, "$sent1", "$sent1"))]);
+    case.bridge.expect_within("yes, push it", "thread", 15.0);
+    // Only with a thread.
+    let refused = case.bridge.tool_err(
+        "reply",
+        json!({"chat_id": "#main", "text": "x", "also_channel": true}),
+    );
+    assert!(refused.contains("give thread too"), "{refused}");
+    assert_eq!(
+        case.bridge.tool(
+            "reply",
+            json!({"chat_id": "#main", "text": "pushed to main\nand tagged",
+                   "thread": "$sent1", "also_channel": true})
+        ),
+        "sent to #main (thread $sent1), and pointed to in the room"
+    );
+    let sent = case.fake.st().sent.clone();
+    let (post, pointer) = (&sent[sent.len() - 2], &sent[sent.len() - 1]);
+    assert_eq!(post["m.relates_to"]["rel_type"], "m.thread", "{post}");
+    assert_eq!(post["body"], "pushed to main\nand tagged", "{post}");
+    // The pointer is in the room, names nobody, and links to the post.
+    assert!(pointer.get("m.relates_to").is_none(), "{pointer}");
+    assert_eq!(pointer["m.mentions"], json!({}), "{pointer}");
+    assert_eq!(
+        pointer["test.mark.thread"],
+        json!({"root": "$sent1", "event": "$sent2"}),
+        "{pointer}"
+    );
+    let body = pointer["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("↳ in a thread: pushed to main https://matrix.to/#/")
+            && body.ends_with("/$sent2?via=s.example"),
+        "{body}"
+    );
+    assert!(
+        pointer["formatted_body"]
+            .as_str()
+            .unwrap()
+            .contains("<a href=\"https://matrix.to/#/"),
+        "{pointer}"
+    );
+    // The history has the line as it was sent.
+    let history = case.bridge.tool("room_history", json!({"limit": 10}));
+    assert!(
+        history.contains("↳ in a thread: pushed to main https://matrix.to/#/")
+            && !history.contains("in a thread: pushed to main and tagged"),
+        "{history}"
+    );
+    // Another bridge's pointer to a thread the session is in: not pushed.
+    let theirs = |text: &str, root: &str| {
+        said_with(
+            text,
+            BOT,
+            None,
+            json!({"m.mentions": {}, "test.mark.thread": {"root": root, "event": "$x"}}),
+        )
+    };
+    case.fake
+        .say(&[ev(theirs("↳ in a thread: merged", "$sent1"))]);
+    case.bridge.nothing(2.0);
+    // From a human's account the marker counts for nothing.
+    case.fake.say(&[ev(said_with(
+        "↳ in a thread: by hand",
+        ANN,
+        None,
+        json!({"m.mentions": {}, "test.mark.thread": {"root": "$sent1", "event": "$x"}}),
+    ))]);
+    case.bridge.expect_within("by hand", "conversation", 15.0);
+    // To one it isn't in, it is a line of the room like any other: here, of
+    // the conversation the session's posts started.
+    case.fake
+        .say(&[ev(theirs("↳ in a thread: elsewhere", "$other"))]);
+    case.bridge.expect_within("elsewhere", "conversation", 15.0);
 }
 
 #[test]
@@ -2100,4 +2201,30 @@ fn react() {
     }
     assert_eq!(case.fake.st().posted.len(), 1);
     case.bridge.ping();
+}
+
+#[test]
+fn on_stdio_it_stops_when_told() {
+    for (name, signal) in [("stdioterm", libc::SIGTERM), ("stdioint", libc::SIGINT)] {
+        let mut case = Case::new(name);
+        case.start();
+        case.fake.say(&[ev(mention("before"))]);
+        case.bridge.expect("before", "mention");
+        let pid = case.bridge.pid();
+        // SAFETY: a signal to a child of the test, which it has not waited for.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let status = common::wait_timeout(case.bridge.child(), common::secs(5.0));
+        assert_eq!(status.and_then(|s| s.code()), Some(0), "{}", case.log());
+        case.start();
+        case.fake.say(&[ev(mention("after"))]);
+        // It may have it from the room's history before a sync gives it, and
+        // say so first: that is as good.
+        let mut got = case.bridge.next(20.0).expect("nothing was delivered");
+        if got["meta"]["kind"] == "digest" {
+            got = case.bridge.next(20.0).expect("nothing after the digest");
+        }
+        let content = got["content"].as_str().unwrap();
+        assert!(content.contains("after"), "{got}");
+        case.bridge.nothing(1.0);
+    }
 }

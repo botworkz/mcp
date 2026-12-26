@@ -178,7 +178,7 @@ pub async fn say(cfg: &Config, mut args: &[String]) -> Result<i32, Error> {
         client.dm_room(&peer).await?
     };
     match &file {
-        Some(file) => client.send_image(&room, file, text.trim()).await?,
+        Some(file) => client.send_image(&room, file, text.trim(), None).await?,
         None => {
             client
                 .send_text(cfg, &room, text.trim_end_matches('\n'), &[], None)

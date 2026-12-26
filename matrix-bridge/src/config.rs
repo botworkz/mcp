@@ -83,6 +83,7 @@ struct People {
 struct BridgeSettings {
     server_name: String,
     channel: String,
+    mark: String,
     default_room: String,
     digest: i64,
     engaged: i64,
@@ -104,6 +105,7 @@ impl Default for BridgeSettings {
         Self {
             server_name: APP.into(),
             channel: String::new(),
+            mark: APP.into(),
             default_room: String::new(),
             digest: 900,
             engaged: 600,
@@ -184,6 +186,9 @@ pub struct Config {
     /// The client's channel capability: what is pushed goes to
     /// `notifications/<channel>`. Empty when the config has none.
     pub channel: String,
+    /// What the bridge's own keys in events and in the account's data begin
+    /// with.
+    pub mark: String,
     pub default_room: String,
     pub rooms: Vec<Room>,
     pub digest: i64,
@@ -398,6 +403,7 @@ impl Config {
             bots,
             mcp_name: b.server_name,
             channel: b.channel,
+            mark: var("MATRIX_BRIDGE_MARK").unwrap_or(b.mark),
             default_room: b.default_room,
             rooms: file.rooms,
             digest: seconds("MATRIX_BRIDGE_DIGEST", b.digest)?,
@@ -559,6 +565,11 @@ mod tests {
             (100, 10, 4, 600)
         );
         assert_eq!((c.mcp_name.as_str(), c.instructions.as_str()), (APP, ""));
+        assert_eq!(c.mark, APP);
+        let c = load("bridge.mark = \"a.b\"", &[]).unwrap();
+        assert_eq!(c.mark, "a.b");
+        let c = load("bridge.mark = \"a.b\"", &[("MATRIX_BRIDGE_MARK", "c.d")]).unwrap();
+        assert_eq!(c.mark, "c.d");
     }
 
     #[test]

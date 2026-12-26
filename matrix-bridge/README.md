@@ -67,6 +67,14 @@ conversation in the room, and the "busy" note for a message in a thread is
 posted in it. `room_history` with `thread` gives that thread instead: its
 first message and its newest replies, from the homeserver.
 
+With `thread`, `also_channel: true` also posts a line in the room that
+points to the post: "↳ in a thread: " and the start of its first line, with
+a matrix.to link to it. Matrix has no "also send to channel" of its own, so
+the line is a message of its own. It mentions nobody, since the post names
+whoever it names, and it carries `<bridge.mark>.thread` (`root`, `event`).
+A bridge whose account is in that thread had the post itself, and keeps the
+line for the digest; for any other it is a line of the room like any other.
+
 `matrix-bridge log` keeps its place likewise, so the log has what was said
 while it was off.
 
@@ -74,12 +82,16 @@ The other commands:
 
     matrix-bridge adduser NAME [--token T]   register NAME, print its password
     matrix-bridge login NAME PASSWORD        save credentials for NAME
+                                             (refused if their file is a link: they
+                                             are kept elsewhere)
     matrix-bridge setup [NAME]               create the rooms of the config
     matrix-bridge say [-t TARGET] [-f FILE] [TEXT...]
                                              post text (or stdin), or a file
     matrix-bridge log                        follow every room, append to a log
 
-The rooms are taken to be unencrypted. It talks to the homeserver with plain
+It can't read encrypted messages. An encrypted room it is in is told so once,
+and so is the session, and a direct message goes to a chat that isn't
+encrypted, made if there is none. It talks to the homeserver with plain
 HTTP requests of the client-server API (`src/matrix.rs`), and to the session
 with JSON-RPC written out by hand (`src/mcp.rs`).
 
@@ -93,6 +105,10 @@ the user and the other humans are, the paths, and what the session is told
 with the environment variables that win over them. The account of a session
 is `$MATRIX_BRIDGE_NICK`.
 
+`bridge.mark` (`$MATRIX_BRIDGE_MARK`; `matrix-bridge`) is what the names of the
+bridge's own keys begin with, by which bridges know each other's automatic
+lines: give all bridges on a server the same.
+
 A session can have a role, named by `$MATRIX_BRIDGE_ROLE`: other instructions
 and a list of the bots it hears, from a `[roles.NAME]` table. The list can
 also come from `$MATRIX_BRIDGE_BOTS` alone, without a table; a role that has
@@ -103,6 +119,11 @@ What the bridge takes in has limits: an image or file larger than
 is cut at `bridge.max_push` (64 KiB), saying how much of it that is; any other
 answer of the homeserver is read up to `homeserver.max_body` (64 MiB), and a
 line from the session up to `bridge.max_line` (1 MiB).
+
+On SIGTERM or SIGINT the bridge stops, with status 0, also as the first
+process of a container. It begins no other call or delivery, and finishes what
+it is in the middle of: a call for up to 5 s, and a delivery, with the saving
+of its place, for up to 10 s.
 
 When the bridge can't deliver, the session is told: one line when a room had
 more than a sync gives, one when a gap had to be skipped, and one when the

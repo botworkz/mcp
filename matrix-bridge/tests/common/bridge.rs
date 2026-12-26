@@ -106,6 +106,11 @@ impl Bridge {
         self.process.as_mut().expect("the bridge was started")
     }
 
+    /// The bridge's process id.
+    pub fn pid(&mut self) -> i32 {
+        self.child().id() as i32
+    }
+
     /// Whether it still runs.
     pub fn running(&mut self) -> bool {
         self.child().try_wait().unwrap().is_none()
