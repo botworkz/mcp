@@ -25,6 +25,7 @@ on:
     - '**/Cargo.toml'
     - '**/Cargo.lock'
     - echo/**
+    - github/**
     - matrix-bridge/**
   pull_request:
     branches: [main]
@@ -36,6 +37,7 @@ on:
     - '**/Cargo.toml'
     - '**/Cargo.lock'
     - echo/**
+    - github/**
     - matrix-bridge/**
   workflow_dispatch:
   release:
@@ -54,16 +56,28 @@ jobs:
       fail-fast: false
       matrix:
         # Single source of truth for tested crates: add the next crate directory name here,
-        # with `image: false` for one that has no runtime image (a stdio MCP server).
+        # with `image: false` for one that has no runtime image (a stdio MCP server), and
+        # `publish: false` for one whose binary is not in the releases. `tool` is one that
+        # the image has to list.
         include:
         - crate: echo
           image: true
+          publish: true
+          tool: echo
+        - crate: github
+          image: true
+          publish: false
+          tool: get_file_contents
         - crate: matrix-bridge
           image: false
+          publish: false
+          tool: ''
     uses: ./.github/workflows/_crate.yml
     with:
       crate: ${{ matrix.crate }}
       image: ${{ matrix.image }}
+      publish: ${{ matrix.publish }}
+      tool: ${{ matrix.tool }}
 
   publish:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'

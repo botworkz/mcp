@@ -9,13 +9,23 @@ on:
         required: true
         type: string
       # Whether the crate is a service with a runtime image: its Dockerfile is
-      # linted, built, smoke-tested over MCP and handed to the publish job. A
-      # crate without one (a stdio MCP server) gets fmt, clippy, tests and a
-      # release build.
+      # linted, built and smoke-tested over MCP. A crate without one (a stdio
+      # MCP server) gets fmt, clippy, tests and a release build.
       image:
         required: false
         type: boolean
         default: true
+      # Whether the publish job gets the binary, for the release and the
+      # published image.
+      publish:
+        required: false
+        type: boolean
+        default: true
+      # A tool that the image's server has to list.
+      tool:
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -221,8 +231,9 @@ jobs:
           "$base")"
         echo "initialize raw response:"
         echo "$body"
-        sid="$(grep -i '^mcp-session-id:' "$hdrs" | sed 's/^[^:]*: *//' | tr -d '\r')"
-        if [ -z "$sid" ]; then
+        # github has no sessions: each request stands alone.
+        sid="$(sed -n 's/^mcp-session-id: *//Ip' "$hdrs" | tr -d '\r')"
+        if [ -z "$sid" ] && [ "$CRATE" != github ]; then
           echo "::error::initialize returned no mcp-session-id"
           docker logs "$cid" || true
           exit 1
@@ -242,7 +253,8 @@ jobs:
           else error("initialize payload assertion failed: \(.)")
           end
 
-    - name: MCP initialized + tools/list + echo call
+    # Without a session curl leaves the empty header out.
+    - name: MCP initialized + tools/list
       if: inputs.image
       id: calls
       run: |
@@ -276,7 +288,13 @@ jobs:
         tools="$(echo "$tools_body" | grep '^data: ' | tail -n1 | sed 's/^data: //')"
         echo "tools=$tools" >> "$GITHUB_OUTPUT"
 
-        # tools/call echo
+    - name: MCP echo call
+      if: inputs.image && inputs.crate == 'echo'
+      id: echo
+      run: |
+        set -euo pipefail
+        base="http://127.0.0.1:18000/mcp"
+        sid="${{ steps.initialize.outputs.session-id }}"
         data='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"message":"ci-smoke-hello"}}}'
         echo_body="$(curl -sS \
           -H 'Content-Type: application/json' \
@@ -289,22 +307,22 @@ jobs:
         echo_payload="$(echo "$echo_body" | grep '^data: ' | tail -n1 | sed 's/^data: //')"
         echo "echo=$echo_payload" >> "$GITHUB_OUTPUT"
 
-    - name: Assert tools/list advertises echo
+    - name: Assert tools/list advertises the crate's tool
       if: inputs.image
       uses: envoyproxy/toolshed/gh-actions/jq@ba740fc0e6b989e1c5f4f4055945238a637d71f6  # actions-v0.3.26
       with:
         input: ${{ steps.calls.outputs.tools }}
         filter: |
-          if (.result.tools | map(.name) | index("echo")) != null
+          if (.result.tools | map(.name) | index("${{ inputs.tool }}")) != null
           then "ok"
-          else error("tools/list does not advertise 'echo': \(.)")
+          else error("tools/list does not advertise '${{ inputs.tool }}': \(.)")
           end
 
     - name: Assert echo tools/call round-trips
-      if: inputs.image
+      if: inputs.image && inputs.crate == 'echo'
       uses: envoyproxy/toolshed/gh-actions/jq@ba740fc0e6b989e1c5f4f4055945238a637d71f6  # actions-v0.3.26
       with:
-        input: ${{ steps.calls.outputs.echo }}
+        input: ${{ steps.echo.outputs.echo }}
         filter: |
           if (.id == 3)
             and (.result.structuredContent.message == "ci-smoke-hello")
@@ -322,7 +340,7 @@ jobs:
         [ -n "${cid:-}" ] && docker rm -f "$cid" || true
 
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-      if: inputs.image
+      if: inputs.image && inputs.publish
       with:
         name: ${{ inputs.crate }}-binary
         path: ${{ env.CRATE }}/target/release/${{ env.BINARY }}
