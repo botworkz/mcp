@@ -57,6 +57,8 @@ const SESSIONS: usize = 64;
 
 /// The protocol's versions that this answers in, the newest first.
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+/// The repository's VERSION, as it was when this was built.
+const VERSION: &str = include_str!("../../VERSION").trim_ascii();
 
 const SESSION: &str = "mcp-session-id";
 
@@ -623,7 +625,10 @@ pub async fn serve(cfg: Arc<Config>) -> Result<(), Error> {
         .layer(DefaultBodyLimit::max(cfg.max_line))
         .layer(from_fn_with_state(served.clone(), checked))
         .with_state(served);
-    log_err(format!("{APP} {}", env!("CARGO_PKG_VERSION")));
+    log_err(format!(
+        "{APP} {}",
+        botwork_version::format_full(VERSION, botwork_version::GIT_SHA)
+    ));
     log_err(format!("starting on {}/mcp", cfg.listen));
     axum::serve(listener, app).await?;
     Ok(())
