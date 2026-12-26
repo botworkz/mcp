@@ -14,7 +14,7 @@ path = "src/main.rs"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 botwork-version = { git = "https://github.com/botworkz/botwork", tag = "v0.4.17" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
