@@ -30,5 +30,10 @@ toml = "1"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
 
+# As small as it gets without `panic = "abort"`: the bridge catches a panic
+# while it handles an event, skips that event, and goes on.
 [profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
 strip = true
