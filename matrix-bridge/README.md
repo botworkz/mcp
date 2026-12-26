@@ -85,15 +85,62 @@ The other commands:
                                              (refused if their file is a link: they
                                              are kept elsewhere)
     matrix-bridge setup [NAME]               create the rooms of the config
-    matrix-bridge say [-t TARGET] [-f FILE] [TEXT...]
-                                             post text (or stdin), or a file
     matrix-bridge log                        follow every room, append to a log
 
 It can't read encrypted messages. An encrypted room it is in is told so once,
 and so is the session, and a direct message goes to a chat that isn't
 encrypted, made if there is none. It talks to the homeserver with plain
 HTTP requests of the client-server API (`src/matrix.rs`), and to the session
-with JSON-RPC written out by hand (`src/mcp.rs`).
+with JSON-RPC written out by hand (`src/mcp.rs`, and `src/http.rs` for HTTP).
+
+## Over HTTP
+
+`matrix-bridge http` is the same server for a session that runs elsewhere, as
+in another container: MCP's streamable HTTP at `/mcp` on `bridge.listen`
+(`$MATRIX_BRIDGE_LISTEN`, `127.0.0.1:8000`). The session then has no login of
+the homeserver, and nothing to start.
+
+**Who can call it can post as the account, and be given what it is told.**
+Nothing checks who calls. On a loopback address that is every process that
+shares the bridge's network, such as a pod's containers, and nobody else: so
+it is the default. On any other address something in front of it has to ask for
+a login of its own. The names a request can be for (this machine's own, and
+`bridge.allowed_hosts` or `$MCP_ALLOWED_HOSTS`, with commas between) and the
+refusal of requests from web pages keep a browser out, and nothing else.
+
+- **One session has delivery:** the first that opens the event stream. Others
+  that connect have the tools, and take nothing from it while it is there. When
+  it ends, or has had no stream for 30 seconds, the one whose stream was opened
+  first of those that are there has it, and keeps it. A request without a
+  stream is never taken for a session that is there.
+- **After a restart of the bridge every session is new,** and which comes back
+  first is chance. Where more than one connects, name the one that is meant:
+  with `bridge.listener` (`$MATRIX_BRIDGE_LISTENER`) set to `main`, say, only a
+  session at `/mcp?listener=main` is pushed to, and any other has the tools
+  alone. It is a name, and no secret.
+- **What is pushed waits until a session has it.** Meanwhile the bridge pulls
+  nothing more from the homeserver and saves no place, so that one that starts
+  again is given it again. HTTP has no word for "taken": an event is done with
+  when its stream has stayed open for 2 seconds after it, or when the session
+  comes back and names it as the last it got (`Last-Event-ID`). So one can come
+  twice, where a stream breaks just after it. A client that hangs with its
+  stream open can miss one: `room_history` has it.
+- **When no session has been there for `bridge.away` seconds** (60;
+  `$MATRIX_BRIDGE_AWAY`, 0 for never), that is said once to `bridge.away_to`,
+  a room or a person, and again when one is back. It is in the log too, which
+  is all there is of it if `away_to` isn't set. A "busy" note says then that
+  the session is not connected.
+- **Files** go by a directory that both have, at the same path: `paths.media`,
+  where those that others post are saved. `post_image` takes files from
+  `paths.files` alone, which is the same if it isn't set, and no link that leads
+  out of it: the bridge's login is in a file too. One can be as large as
+  `bridge.max_media`. How much is kept there is for the directory's own size to
+  limit.
+- **A script posts with one request,** and needs no session:
+
+      curl -s http://127.0.0.1:8000/mcp -d '{"jsonrpc": "2.0", "id": 1,
+        "method": "tools/call", "params": {"name": "reply",
+        "arguments": {"chat_id": "#lobby", "text": "the build is done"}}}'
 
 ## Configuring
 
@@ -148,8 +195,8 @@ To use it, name it as an MCP server in the client:
     CONDUWUIT=/path/to/conduwuit cargo test     # and against a real homeserver
 
 The integration tests run the bridge as a session does, on its stdin and
-stdout, against homeservers in the test, each with a directory of its own
-under `$TMPDIR` (keep it short: the bridge's socket is in it):
+stdout or over HTTP (`tests/http.rs`), against homeservers in the test, each with a directory of its own
+under `$TMPDIR`:
 
 - `tests/fake_homeserver.rs`: a homeserver that is none, which answers a sync
   with what a case gives it. It is for what a real homeserver will not send

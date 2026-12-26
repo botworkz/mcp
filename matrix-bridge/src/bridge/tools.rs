@@ -87,7 +87,7 @@ fn history_limit(value: Option<&Value>) -> Result<usize, Error> {
 }
 
 impl Bridge {
-    fn client(&self) -> Result<Arc<Client>, Error> {
+    pub(super) fn client(&self) -> Result<Arc<Client>, Error> {
         self.st()
             .client
             .clone()
@@ -95,7 +95,7 @@ impl Bridge {
     }
 
     /// chat_id ("#room", a name, a room id) -> the room to post to.
-    async fn target_room(&self, chat_id: &str) -> Result<String, Error> {
+    pub(super) async fn target_room(&self, chat_id: &str) -> Result<String, Error> {
         let chat_id = chat_id.trim();
         let client = self.client()?;
         if !chat_id.starts_with(['#', '!']) {
@@ -140,7 +140,7 @@ impl Bridge {
     }
 
     /// Waits until the rooms are known, at the start or after the server was away.
-    async fn wait_ready(&self) -> Result<(), Error> {
+    pub(super) async fn wait_ready(&self) -> Result<(), Error> {
         let mut ready = self.ready.subscribe();
         match tokio::time::timeout(Duration::from_secs(30), ready.wait_for(|r| *r)).await {
             Ok(Ok(_)) => Ok(()),
@@ -323,6 +323,11 @@ impl Bridge {
                     Some(p) if !p.is_null() => expand(&text_of(Some(p))),
                     _ => return Err(Error::Other("no path".into())),
                 };
+                let data = match crate::http::get() {
+                    Some(_) => crate::http::shared_file(&self.cfg, &path)?,
+                    None => std::fs::read(&path)
+                        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?,
+                };
                 let (thread, relates) = self.placed(&room, thread, reply_to).await?;
                 self.before_send(&room, thread.as_deref());
                 let client = self.client()?;
@@ -330,6 +335,7 @@ impl Bridge {
                     .send_image(
                         &room,
                         &path,
+                        &data,
                         &text_of(args.get("caption")),
                         relates.as_ref(),
                     )

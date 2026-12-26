@@ -1,19 +1,17 @@
-//! The MCP server the client starts: JSON-RPC on stdin and stdout, a line
-//! each. It is written out here because it is small, and because what it
+//! The MCP server: what it answers, and for a client that starts it, JSON-RPC
+//! on stdin and stdout, a line each (`http` has it over HTTP). It is written out here because it is small, and because what it
 //! pushes (`notifications/<channel>`, on the client's channel capability
 //! named in the config) must be known to have been written.
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinSet;
 
-use crate::bridge::{Bridge, emit_line, guarded};
+use crate::bridge::{Bridge, emit_line};
 use crate::config::Config;
 use crate::error::log_err;
 use crate::events::truthy;
@@ -133,66 +131,6 @@ async fn answer(bridge: &Bridge, msg: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-/// Posts for `say` in a shell, through the running bridge.
-async fn say_socket(bridge: Arc<Bridge>) {
-    let path = bridge.cfg.socket();
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(e) => return log_err(format!("{}: {e}", path.display())),
-    };
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => drop(tokio::spawn(said(bridge.clone(), stream))),
-            Err(e) => {
-                log_err(format!("{}: {e}", path.display()));
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-}
-
-async fn said(bridge: Arc<Bridge>, mut stream: UnixStream) {
-    // Under a guard: a fault here is said to who asked, as any other error.
-    let mut answering = None;
-    let outcome = guarded(async {
-        let mut data = Vec::new();
-        let mut asked = (&mut stream).take(1 << 22);
-        let read = asked.read_to_end(&mut data);
-        tokio::time::timeout(Duration::from_secs(15), read)
-            .await
-            .map_err(|_| "nothing was asked")?
-            .map_err(|e| e.to_string())?;
-        let req: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-        let text = req.get("text").cloned().unwrap_or(json!(""));
-        answering = Some(stop::answering().await);
-        let file = req.get("file").filter(|f| truthy(f));
-        let (tool, args) = match file {
-            Some(file) => (
-                "post_image",
-                json!({"chat_id": req["target"], "path": file, "caption": text}),
-            ),
-            None => ("reply", json!({"chat_id": req["target"], "text": text})),
-        };
-        bridge
-            .call_tool(tool, &args)
-            .await
-            .map_err(|e| e.to_string())
-    })
-    .await;
-    let outcome: Result<String, String> =
-        outcome.unwrap_or_else(|panic| Err(format!("a fault of the bridge: {panic}")));
-    let line = match outcome {
-        Ok(result) => format!("ok: {result}\n"),
-        Err(e) => format!("error: {e}\n"),
-    };
-    let _ = stream.write_all(line.as_bytes()).await;
-    let _ = stream.shutdown().await;
-    // Until it is told: a stop waits for that too.
-    drop(answering);
-}
-
 /// The answer to a request that could not be carried out for a fault here.
 fn failed(id: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id,
@@ -201,7 +139,7 @@ fn failed(id: Value) -> Value {
 
 /// Runs a part of the bridge it can't do without: if that part panics, the
 /// whole bridge ends, and the session is told by its end that it has none.
-fn vital(what: &'static str, part: impl Future<Output = ()> + Send + 'static) {
+pub fn vital(what: &'static str, part: impl Future<Output = ()> + Send + 'static) {
     watched(part, move |e| {
         log_err(format!("{what} ended badly: {e}: stopping"));
         std::process::exit(1);
@@ -231,7 +169,7 @@ fn watched(
 
 /// Carries out a request in a task of its own, so that the one who asked is
 /// answered even if it panics.
-async fn answer_always(bridge: Arc<Bridge>, msg: Value) -> Option<Value> {
+pub async fn answer_always(bridge: Arc<Bridge>, msg: Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     carried_out(
         id,
@@ -260,7 +198,7 @@ fn id_of(text: &[u8]) -> Option<Id> {
 }
 
 /// The `id` of a request that could be read, as it was written.
-fn id_as_written(line: &[u8]) -> Option<Id> {
+pub fn id_as_written(line: &[u8]) -> Option<Id> {
     #[derive(serde::Deserialize)]
     struct Asked<'a> {
         #[serde(borrow)]
@@ -271,7 +209,7 @@ fn id_as_written(line: &[u8]) -> Option<Id> {
 }
 
 /// An answer as the line it is sent as, under the `id` as it was written.
-fn answer_line(answer: &Value, id: Option<&RawValue>) -> String {
+pub fn answer_line(answer: &Value, id: Option<&RawValue>) -> String {
     struct Under<'a>(&'a serde_json::Map<String, Value>, &'a RawValue);
     impl serde::Serialize for Under<'_> {
         fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
@@ -451,7 +389,9 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-pub async fn serve(cfg: Arc<Config>) {
+/// Starts the bridge: what follows the rooms, what makes the digest, and what
+/// ends it when it is told to stop.
+pub fn start(cfg: &Arc<Config>) -> Arc<Bridge> {
     // Background agents and sessions start their own copy of this server.
     // Only the first per name delivers messages and sends "busy" notes;
     // the rest still sync, so their tools work.
@@ -460,7 +400,6 @@ pub async fn serve(cfg: Arc<Config>) {
     if passive {
         log_err("no bridge.channel in the config: nothing is pushed, only the tools answer");
     }
-    let mut _lock = None;
     if !cfg.nick.is_empty() && !passive {
         match std::fs::File::create(cfg.lock()) {
             Ok(file) => {
@@ -471,7 +410,8 @@ pub async fn serve(cfg: Arc<Config>) {
                         cfg.nick
                     ));
                 }
-                _lock = Some(file);
+                // Held for as long as this runs.
+                std::mem::forget(file);
             }
             Err(e) => log_err(format!("{}: {e}", cfg.lock().display())),
         }
@@ -488,10 +428,15 @@ pub async fn serve(cfg: Arc<Config>) {
         vital("following the rooms", bridge.clone().run());
         if !passive {
             vital("the digest", bridge.clone().digest_loop());
-            vital("the socket for `say`", say_socket(bridge.clone()));
         }
     }
 
+    bridge
+}
+
+/// The bridge for a session that started it, on stdin and stdout.
+pub async fn serve(cfg: Arc<Config>) {
+    let bridge = start(&cfg);
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut running = JoinSet::new();
     let mut line = Vec::new();

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::error::Error;
 
-/// The program's name: in its paths, its socket and what it logs.
+/// The program's name: in its paths and what it logs.
 pub const APP: &str = "matrix-bridge";
 
 #[derive(Deserialize, Default)]
@@ -60,6 +60,7 @@ struct Session {
 struct Paths {
     credentials: Option<String>,
     media: Option<String>,
+    files: Option<String>,
     state: Option<String>,
     log: Option<String>,
 }
@@ -84,6 +85,11 @@ struct BridgeSettings {
     server_name: String,
     channel: String,
     mark: String,
+    listen: String,
+    allowed_hosts: Vec<String>,
+    listener: String,
+    away: i64,
+    away_to: String,
     default_room: String,
     digest: i64,
     engaged: i64,
@@ -106,6 +112,11 @@ impl Default for BridgeSettings {
             server_name: APP.into(),
             channel: String::new(),
             mark: APP.into(),
+            listen: "127.0.0.1:8000".into(),
+            allowed_hosts: Vec::new(),
+            listener: String::new(),
+            away: 60,
+            away_to: String::new(),
             default_room: String::new(),
             digest: 900,
             engaged: 600,
@@ -172,6 +183,8 @@ pub struct Config {
     pub credentials: PathBuf,
     pub registration_tokens: PathBuf,
     pub media: PathBuf,
+    /// Where a session that is reached over HTTP posts files from.
+    pub files: PathBuf,
     pub state: PathBuf,
     pub log: PathBuf,
     pub runtime: PathBuf,
@@ -189,6 +202,17 @@ pub struct Config {
     /// What the bridge's own keys in events and in the account's data begin
     /// with.
     pub mark: String,
+    /// Where `http` listens, and the names besides this machine's own that a
+    /// request can be for.
+    pub listen: String,
+    pub hosts: Vec<String>,
+    /// The name that a session has to give in its URL to be pushed to. Any
+    /// can be if this is empty.
+    pub listener: String,
+    /// So many seconds without a session, and it is said to `away_to`, a room
+    /// or a person. Over HTTP alone.
+    pub away: i64,
+    pub away_to: String,
     pub default_room: String,
     pub rooms: Vec<Room>,
     pub digest: i64,
@@ -384,6 +408,10 @@ impl Config {
                 None => path(file.paths.credentials, home.join(".config").join(APP)),
             },
             registration_tokens: path(file.homeserver.registration_tokens, PathBuf::new()),
+            files: path(
+                file.paths.files.or(file.paths.media.clone()),
+                home.join(".cache").join(APP).join("media"),
+            ),
             media: path(
                 file.paths.media,
                 home.join(".cache").join(APP).join("media"),
@@ -404,6 +432,18 @@ impl Config {
             mcp_name: b.server_name,
             channel: b.channel,
             mark: var("MATRIX_BRIDGE_MARK").unwrap_or(b.mark),
+            listen: var("MATRIX_BRIDGE_LISTEN").unwrap_or(b.listen),
+            hosts: match env("MCP_ALLOWED_HOSTS") {
+                Some(hosts) => hosts
+                    .split(',')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                None => b.allowed_hosts,
+            },
+            listener: var("MATRIX_BRIDGE_LISTENER").unwrap_or(b.listener),
+            away: seconds("MATRIX_BRIDGE_AWAY", b.away)?,
+            away_to: b.away_to,
             default_room: b.default_room,
             rooms: file.rooms,
             digest: seconds("MATRIX_BRIDGE_DIGEST", b.digest)?,
@@ -476,10 +516,6 @@ impl Config {
         } else {
             format!("@{name}:{}", self.server_name)
         }
-    }
-
-    pub fn socket(&self) -> PathBuf {
-        self.runtime.join(format!("{APP}-{}.sock", self.nick))
     }
 
     pub fn lock(&self) -> PathBuf {
@@ -598,10 +634,6 @@ mod tests {
         assert!(c.bots.is_none());
         assert_eq!(c.tools["reply"].params["chat_id"], "where");
         assert_eq!(
-            c.socket(),
-            Path::new("/home/x/.cache").join(format!("{APP}-slot.sock"))
-        );
-        assert_eq!(
             c.lock(),
             Path::new("/home/x/.cache").join(format!("{APP}-slot.lock"))
         );
@@ -651,10 +683,6 @@ mod tests {
         assert_eq!((c.digest, c.engaged, c.ack, c.late), (0, 60, 5, 1));
         assert_eq!(c.instructions, "slot for ann in #main: 1 min, 5 s");
         assert_eq!(c.runtime, Path::new("/run/x"));
-        assert_eq!(
-            c.socket(),
-            Path::new("/run/x").join(format!("{APP}-slot.sock"))
-        );
         // Without a role that names bots, the variable for them says nothing.
         assert!(c.bots.is_none());
     }

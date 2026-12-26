@@ -64,8 +64,7 @@ pub fn until(wait: f64, what: impl Fn() -> String, mut done: impl FnMut() -> boo
     }
 }
 
-/// A directory of a test's own under $TMPDIR, short enough for the bridge's
-/// socket in it. It is removed when the test passes, and kept when it fails.
+/// A directory of a test's own under $TMPDIR. It is removed when the test passes, and kept when it fails.
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
@@ -77,15 +76,7 @@ impl Scratch {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        // The bridge's socket is in it, and a socket's path is short (108 bytes).
-        let sock = dir.join("matrix-bridge-tester.sock");
-        assert!(
-            sock.as_os_str().len() < 108,
-            "TMPDIR is too long for a socket's path: {}",
-            sock.display()
-        );
-        Scratch(dir)
+        Scratch(dir.canonicalize().unwrap())
     }
 
     pub fn path(&self) -> &Path {

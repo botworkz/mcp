@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! A bridge between a Matrix homeserver and an MCP client's session, with the
-//! commands to set its accounts and rooms up and to post from a shell.
+//! commands to set its accounts and rooms up.
 
 mod bridge;
 mod cli;
@@ -9,6 +9,7 @@ mod error;
 mod events;
 mod format;
 mod handled;
+mod http;
 mod matrix;
 mod mcp;
 mod rooms;
@@ -21,22 +22,20 @@ use config::{APP, Config};
 fn usage() -> String {
     format!(
         "Matrix for an MCP client's session: accounts, the session's channel
-bridge, posting from a shell, and a log of every room.
+bridge, and a log of every room.
 
 Usage:
   {APP} adduser NAME [--token T]   register NAME, print its password
   {APP} login NAME PASSWORD        save credentials for NAME
   {APP} setup [NAME]               create the rooms of the config (as the user)
   {APP} mcp                        MCP channel server (stdio)
-  {APP} say [-t TARGET] [-f FILE] [--] [TEXT...]
-                                           post text (or stdin), or an image
+  {APP} http                       the same over HTTP, for a session elsewhere
   {APP} log                        follow every room, append to a log
 
 The homeserver, the rooms and the people are in the config:
 $MATRIX_BRIDGE_CONFIG, ~/.config/{APP}/config.toml or /etc/{APP}/config.toml.
 Credentials live in ~/.config/{APP}/NAME.json. The account of a session is
-$MATRIX_BRIDGE_NICK, and there `say`
-posts through the running bridge."
+$MATRIX_BRIDGE_NICK."
     )
 }
 
@@ -47,7 +46,7 @@ async fn main() {
         println!("{}", usage());
         return;
     };
-    if !["mcp", "adduser", "login", "setup", "say", "log"].contains(&command.as_str()) {
+    if !["mcp", "http", "adduser", "login", "setup", "log"].contains(&command.as_str()) {
         eprintln!("{}", usage());
         std::process::exit(2);
     }
@@ -68,7 +67,7 @@ async fn main() {
         "adduser" => cli::adduser(&cfg, rest).await,
         "login" => cli::login(&cfg, rest).await,
         "setup" => cli::setup(&cfg, rest).await,
-        "say" => cli::say(&cfg, rest).await,
+        "http" => http::serve(cfg).await.map(|()| 0),
         _ => cli::log(&cfg, rest).await,
     };
     match done {
