@@ -26,7 +26,7 @@ FROM ${BINARY_SOURCE} AS binary-source
 
 
 # Debian 13, as a binary built on CI's runner needs glibc 2.38.
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:202758b50b32f2505ae15f2cb35558d04bbeb95a33f92e9bb6124079978a7612
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 ARG GIT_SHA=""
 ARG BOTWORK_VERSION=""
 LABEL org.opencontainers.image.revision="${GIT_SHA}"
