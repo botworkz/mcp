@@ -3,6 +3,8 @@
 This repository hosts MCP servers used by [`phlax/botspace`](https://github.com/phlax/botspace).
 
 - `botwork-mcp-echo/`: Rust `rmcp` Streamable HTTP echo server (`mcp-echo`).
+- `github/`: GitHub's API as an MCP server (`mcp-github`). It is built and tested, and not
+  published yet.
 - `matrix-bridge/`: a bridge between a Matrix homeserver and an MCP client's
   session, as a stdio MCP channel server (`matrix-bridge`). It has no container
   image.
@@ -37,7 +39,9 @@ ghcr.io/botworkz/mcp/<svc>
 When adding a new crate/containerized service, update:
 
 1. the crate directory and `<crate>/Dockerfile`
-2. the crate matrix and publish loop in `.github/workflows/ci.yml`
+2. the crate matrix in `.github/workflows/ci.yml`, and its publish loop unless the crate has
+   `publish: false`
+3. `.github/dependabot.yml`
 
 ## Versioning
 

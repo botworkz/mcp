@@ -1,0 +1,138 @@
+//! For a server that several callers share with one login, each known by a name that the proxy
+//! before it sets. It is on when GITHUB_SHARED is `true`. Then a call without a name is refused,
+//! the log says who changed what, and nobody can merge, approve a pull request, or change files and
+//! branches.
+
+use std::future::Future;
+
+use rmcp::model::Extensions;
+
+use crate::{
+    error::GithubError,
+    route::{Call, Route},
+};
+
+/// The proxy sets it, and takes out any that came with the call.
+pub const CALLER_HEADER: &str = "x-caller";
+
+tokio::task_local! {
+    static CALLER: Caller;
+}
+
+/// Who called, and which tool.
+#[derive(Debug, Clone)]
+struct Caller {
+    name: Option<String>,
+    tool: String,
+}
+
+/// Runs a tool in the name of who called it, which each request has to say anew.
+pub async fn called<F: Future>(request: &Extensions, tool: &str, run: F) -> F::Output {
+    let name = request.get::<http::request::Parts>().and_then(|parts| {
+        let mut all = parts.headers.get_all(CALLER_HEADER).iter();
+        let name = all.next()?.to_str().ok()?;
+        let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        (all.next().is_none() && !name.is_empty() && name.chars().all(plain))
+            .then(|| name.to_string())
+    });
+    let caller = Caller {
+        name,
+        tool: tool.to_string(),
+    };
+    CALLER.scope(caller, run).await
+}
+
+pub(crate) fn shared(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<bool> {
+    match var("GITHUB_SHARED").as_deref() {
+        None | Some("" | "false") => Ok(false),
+        Some("true") => Ok(true),
+        _ => anyhow::bail!("GITHUB_SHARED is neither true nor false"),
+    }
+}
+
+/// What a shared server changes. All else is refused, also what a server gets later on: a test
+/// wants each of them here or in OFF.
+const ON: &[(&str, &str)] = &[
+    ("PATCH", "/repos/{}/{}/pulls/comments/{}"),
+    ("POST", "/repos/{}/{}/pulls/{}/requested_reviewers"),
+    ("DELETE", "/repos/{}/{}/pulls/{}/requested_reviewers"),
+    ("PATCH", "/repos/{}/{}/issues/comments/{}"),
+    ("POST", "/repos/{}/{}/issues/{}/labels"),
+    ("DELETE", "/repos/{}/{}/issues/{}/labels/{}"),
+    ("POST", "/repos/{}/{}/issues/{}/assignees"),
+    ("DELETE", "/repos/{}/{}/issues/{}/assignees"),
+    ("POST", "/repos/{}/{}/actions/workflows/{}/dispatches"),
+    ("POST", "/repos/{}/{}/actions/runs/{}/cancel"),
+    ("POST", "/repos/{}/{}/actions/runs/{}/approve"),
+    ("POST", "/repos/{}/{}/actions/runs/{}/pending_deployments"),
+    ("POST", "/graphql"),
+    ("POST", "/repos/{}/{}/actions/jobs/{}/rerun"),
+    ("POST", "/repos/{}/{}/actions/runs/{}/rerun"),
+    ("POST", "/repos/{}/{}/actions/runs/{}/rerun-failed-jobs"),
+    ("POST", "/repos/{}/{}/issues"),
+    ("PATCH", "/repos/{}/{}/issues/{}"),
+    ("POST", "/repos/{}/{}/issues/{}/comments"),
+    ("POST", "/repos/{}/{}/issues/{}/sub_issues"),
+    ("POST", "/repos/{}/{}/pulls"),
+    ("PATCH", "/repos/{}/{}/pulls/{}"),
+    ("POST", "/repos/{}/{}/pulls/{}/comments/{}/replies"),
+    ("POST", "/repos/{}/{}/pulls/{}/reviews"),
+    ("DELETE", "/repos/{}/{}/pulls/{}/reviews/{}"),
+    ("POST", "/repos/{}/{}/pulls/{}/reviews/{}/events"),
+];
+/// Merging is the owner's, and files and branches are git's.
+const OFF: &[(&str, &str)] = &[
+    ("DELETE", "/repos/{}/{}/contents/{*}"),
+    ("PUT", "/repos/{}/{}/contents/{*}"),
+    ("POST", "/repos/{}/{}/git/commits"),
+    ("POST", "/repos/{}/{}/git/refs"),
+    ("PATCH", "/repos/{}/{}/git/refs/heads/{*}"),
+    ("POST", "/repos/{}/{}/git/trees"),
+    ("PUT", "/repos/{}/{}/pulls/{}/merge"),
+    ("PUT", "/repos/{}/{}/pulls/{}/update-branch"),
+];
+
+/// Whether it is settled if a shared server makes this call.
+pub fn settled(route: &Route) -> bool {
+    let route = (route.method, route.path);
+    route.0 == "GET" || ON.contains(&route) != OFF.contains(&route)
+}
+
+/// Whether a shared server makes this call.
+pub(crate) fn check(call: &Call) -> Result<(), GithubError> {
+    let why = if !CALLER.try_with(|c| c.name.is_some()).unwrap_or(false) {
+        "the call has no caller's name"
+    } else if call.reads() {
+        return Ok(());
+    } else if !ON.contains(&(call.route.method, call.route.path)) {
+        "this is off here for everybody: merging, and what changes files or branches"
+    } else {
+        // Without an event a review is pending, and is asked about again when it is sent off.
+        match call.body.as_ref().and_then(|b| b.get("event")) {
+            None => return Ok(()),
+            Some(event) if matches!(event.as_str(), Some("COMMENT" | "REQUEST_CHANGES")) => {
+                return Ok(())
+            }
+            Some(_) => "a review can only be COMMENT or REQUEST_CHANGES here",
+        }
+    };
+    tracing::warn!("[mcp-github] refused {}: {why}", said(call));
+    Err(GithubError::Refused(why))
+}
+
+/// A call for the log: who, by which tool, where, the numbers in it, and what the tool notes.
+/// Nothing of what is written.
+pub(crate) fn said(call: &Call) -> String {
+    let caller = CALLER.try_with(Clone::clone).ok();
+    let (name, tool) = match &caller {
+        Some(c) => (c.name.as_deref().unwrap_or("nobody"), c.tool.as_str()),
+        None => ("nobody", "no tool"),
+    };
+    let repo = call.repo().unwrap_or_else(|| "no repository".into());
+    let numbers: String = call.numbers().map(|n| format!(" {n}")).collect();
+    let route = call.route;
+    format!(
+        "{name} {tool} {repo:?}{numbers}{} ({} {})",
+        call.note, route.method, route.path
+    )
+}

@@ -1,0 +1,31 @@
+# botwork-mcp-github
+
+`mcp-github` is GitHub's API as one MCP server. It serves Streamable HTTP with the MCP endpoint
+at `/mcp`.
+
+- Env vars: `GITHUB_TOKEN`, or `GITHUB_TOKEN_FILE` with a file that has it,
+  `GITHUB_API_BASE`, `GITHUB_REQUEST_TIMEOUT_SECS`,
+  `GITHUB_MCP_LISTEN` (`127.0.0.1:8000`; the image sets `0.0.0.0:8000`),
+  `GITHUB_SHARED` (below)
+
+**Whoever reaches its port has all that the login can do**, unless it is shared (below): it asks
+nobody who they are. The image listens on every address, so publish the port to this machine
+alone (`127.0.0.1:8000:8000`) before giving it a login.
+
+Without a login it reads what is public. What else a call needs is the login's to have:
+
+| Tools, in `src/tools/` | Scope |
+|---|---|
+| `repos`: branches, commits, tags, releases, checks, alerts, advisories, searches | none for what is public |
+| `issues` | `issues` |
+| `pulls` | `pull_requests` |
+| `contents`: files and branches | `contents` |
+| `actions`: runs, jobs, their logs and reruns | `actions` |
+
+A tool can ask only for the calls that its file names, each a method and a path of GitHub's
+API: what a caller says fills in a segment of it, and never makes another address.
+
+With `GITHUB_SHARED=true` several callers can share the server and its login, which it then has
+to have. A proxy before it names each in the header `x-caller`, a call without a name is refused,
+and the log says who changed what. Nobody can then merge, approve a pull request, or change
+files and branches.
