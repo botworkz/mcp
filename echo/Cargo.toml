@@ -23,3 +23,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde_json = "1.0"
+
+# As small as it gets while a panic in one call loses that call alone: with
+# `panic = "abort"` it would end the whole server.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

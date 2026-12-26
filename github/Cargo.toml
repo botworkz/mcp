@@ -33,3 +33,11 @@ wiremock = "0.6"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# As small as it gets while a panic in one call loses that call alone: with
+# `panic = "abort"` it would end the whole server.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
