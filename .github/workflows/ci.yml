@@ -4,7 +4,8 @@
 # - Keep VERSION at a pre-release value during development (e.g. 0.1.4-dev).
 # - To cut a release, update VERSION to MAJOR.MINOR.PATCH (no suffix) and merge to main.
 # - publish builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION} and
-#   creates a GitHub Release for v${VERSION} with botwork-mcp-echo attached.
+#   mcp-github:${VERSION}, and creates a GitHub Release for v${VERSION} with
+#   botwork-mcp-echo and botwork-mcp-github attached.
 # - On release: [published], the bump job advances VERSION to the next minor -dev
 #   and pushes back to main.
 # - If a clean VERSION sits on main for more than one push (e.g. a chore
@@ -66,7 +67,7 @@ jobs:
           tool: echo
         - crate: github
           image: true
-          publish: false
+          publish: true
           tool: get_file_contents
         - crate: matrix-bridge
           image: false
@@ -106,17 +107,17 @@ jobs:
         tag="v${raw}"
         # `gh release view` exits 0 if the release exists, non-zero otherwise.
         # When VERSION is non-dev but a release for the tag already exists, the
-        # publish path would silently overwrite the GHCR :${raw} container tag
-        # for mcp-echo and re-upload botwork-mcp-echo to the existing GitHub
-        # Release — both built from a different commit. Refuse to do that:
+        # publish path would silently overwrite the GHCR :${raw} container tags
+        # and re-upload the binaries to the existing GitHub Release, all built
+        # from a different commit. Refuse to do that:
         # warn loudly and treat this run as a no-op. Recovery is to bump
         # VERSION (either to the next -dev for ongoing development, or to the
         # next MAJOR.MINOR.PATCH if you actually meant to cut a new release).
         if gh release view "${tag}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
           echo "is_release=false" >> "$GITHUB_OUTPUT"
           echo "::warning::VERSION=${raw} is non-dev but release ${tag} already exists"
-          echo "    — refusing to republish (would overwrite ghcr.io/botworkz/mcp/mcp-echo:${raw} "
-          echo "      and re-upload botwork-mcp-echo from a different commit). Bump VERSION and re-run."
+          echo "    — refusing to republish (would overwrite the images' :${raw} in ghcr.io/botworkz/mcp "
+          echo "      and re-upload the binaries from a different commit). Bump VERSION and re-run."
         else
           echo "is_release=true" >> "$GITHUB_OUTPUT"
           echo "VERSION=${raw} is a clean semver and ${tag} does not exist — proceeding with publish."
@@ -139,9 +140,8 @@ jobs:
       with:
         pattern: '*-binary'
         path: .ci-artifacts
-        # Every binary straight into .ci-artifacts: without this, one
-        # matching artifact is extracted there but several each get a
-        # directory, and matrix-bridge uploads none, so echo is now alone.
+        # Every binary straight into .ci-artifacts: without this, several
+        # matching artifacts each get a directory of their own.
         merge-multiple: true
 
     - name: Publish container images
@@ -149,7 +149,7 @@ jobs:
       run: |
         set -euo pipefail
         VERSION="${{ steps.version.outputs.version }}"
-        for crate in echo; do
+        for crate in echo github; do
           binary="botwork-mcp-${crate}"
           install -D -m 0755 ".ci-artifacts/${binary}" ".ci-prebuilt/${crate}/${binary}"
           docker buildx build \
