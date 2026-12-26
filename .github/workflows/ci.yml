@@ -3,9 +3,9 @@
 # Release flow:
 # - Keep VERSION at a pre-release value during development (e.g. 0.1.4-dev).
 # - To cut a release, update VERSION to MAJOR.MINOR.PATCH (no suffix) and merge to main.
-# - publish builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION} and
-#   mcp-github:${VERSION}, and creates a GitHub Release for v${VERSION} with
-#   botwork-mcp-echo and botwork-mcp-github attached.
+# - publish builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION},
+#   mcp-github:${VERSION} and mcp-matrix-bridge:${VERSION}, and creates a GitHub Release
+#   for v${VERSION} with botwork-mcp-echo, botwork-mcp-github and matrix-bridge attached.
 # - On release: [published], the bump job advances VERSION to the next minor -dev
 #   and pushes back to main.
 # - If a clean VERSION sits on main for more than one push (e.g. a chore
@@ -59,7 +59,7 @@ jobs:
         # Single source of truth for tested crates: add the next crate directory name here,
         # with `image: false` for one that has no runtime image (a stdio MCP server), and
         # `publish: false` for one whose binary is not in the releases. `tool` is one that
-        # the image has to list.
+        # the image has to list, and `binary` the binary's name if it isn't botwork-mcp-CRATE.
         include:
         - crate: echo
           image: true
@@ -70,15 +70,17 @@ jobs:
           publish: true
           tool: get_file_contents
         - crate: matrix-bridge
-          image: false
-          publish: false
-          tool: ''
+          image: true
+          publish: true
+          tool: reply
+          binary: matrix-bridge
     uses: ./.github/workflows/_crate.yml
     with:
       crate: ${{ matrix.crate }}
       image: ${{ matrix.image }}
       publish: ${{ matrix.publish }}
       tool: ${{ matrix.tool }}
+      binary: ${{ matrix.binary }}
 
   publish:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -149,8 +151,9 @@ jobs:
       run: |
         set -euo pipefail
         VERSION="${{ steps.version.outputs.version }}"
-        for crate in echo github; do
+        for crate in echo github matrix-bridge; do
           binary="botwork-mcp-${crate}"
+          [ "$crate" != matrix-bridge ] || binary=matrix-bridge
           install -D -m 0755 ".ci-artifacts/${binary}" ".ci-prebuilt/${crate}/${binary}"
           docker buildx build \
             --platform linux/amd64 \

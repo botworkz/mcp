@@ -142,6 +142,21 @@ refusal of requests from web pages keep a browser out, and nothing else.
         "method": "tools/call", "params": {"name": "reply",
         "arguments": {"chat_id": "#lobby", "text": "the build is done"}}}'
 
+## As a container
+
+The image, `ghcr.io/botworkz/mcp/mcp-matrix-bridge`, runs `matrix-bridge http`
+as a user that isn't root (65532). It listens on `127.0.0.1:8000`, which a
+session in the same pod reaches and a published port doesn't: for that, set
+`$MATRIX_BRIDGE_LISTEN`, and put something in front that asks who calls. It
+takes:
+
+- the config at `/etc/matrix-bridge/config.toml`, and `$MATRIX_BRIDGE_NICK`;
+- the account's credentials, in `paths.credentials`;
+- a volume that stays for `paths.state`, or a restart forgets where it was;
+- a volume it shares with the session for `paths.media`, for files.
+
+Another command goes in the place of `http`, such as `log`.
+
 ## Configuring
 
 Nothing about a deployment is in the program. The homeserver, the rooms, who

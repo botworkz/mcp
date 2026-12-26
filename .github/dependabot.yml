@@ -64,6 +64,15 @@ updates:
   - dependencies
   - docker
 
+- package-ecosystem: docker
+  directory: "/matrix-bridge"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 10
+  labels:
+  - dependencies
+  - docker
+
 # GitHub Actions used by the workflows in .github/workflows
 - package-ecosystem: github-actions
   directory: "/"

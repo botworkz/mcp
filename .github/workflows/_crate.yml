@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: ''
+      # The binary's name, if it isn't botwork-mcp-CRATE.
+      binary:
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -36,7 +41,7 @@ jobs:
     env:
       CRATE: ${{ inputs.crate }}
       SERVICE: mcp-${{ inputs.crate }}
-      BINARY: botwork-mcp-${{ inputs.crate }}
+      BINARY: ${{ inputs.binary || format('botwork-mcp-{0}', inputs.crate) }}
       DOCKERFILE: ${{ inputs.crate }}/Dockerfile
 
     steps:
@@ -177,7 +182,9 @@ jobs:
       if: inputs.image
       run: |
         set -euo pipefail
-        cid="$(docker run -d --rm -p 18000:8000 "botwork/$SERVICE:ci")"
+        # matrix-bridge's image listens on loopback alone if it isn't told otherwise.
+        cid="$(docker run -d --rm -p 18000:8000 \
+          -e MATRIX_BRIDGE_LISTEN=0.0.0.0:8000 "botwork/$SERVICE:ci")"
         echo "cid=$cid" >> "$GITHUB_ENV"
 
         ready=false
@@ -238,7 +245,8 @@ jobs:
           docker logs "$cid" || true
           exit 1
         fi
-        payload="$(echo "$body" | grep '^data: ' | tail -n1 | sed 's/^data: //')"
+        # An event stream, or plain JSON.
+        payload="$(echo "$body" | sed -n 's/^data: //p; /^{/p' | tail -n1)"
         echo "session-id=$sid" >> "$GITHUB_OUTPUT"
         echo "payload=$payload" >> "$GITHUB_OUTPUT"
 
@@ -285,7 +293,7 @@ jobs:
           "$base")"
         echo "tools/list raw response:"
         echo "$tools_body"
-        tools="$(echo "$tools_body" | grep '^data: ' | tail -n1 | sed 's/^data: //')"
+        tools="$(echo "$tools_body" | sed -n 's/^data: //p; /^{/p' | tail -n1)"
         echo "tools=$tools" >> "$GITHUB_OUTPUT"
 
     - name: MCP echo call
