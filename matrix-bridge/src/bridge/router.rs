@@ -203,7 +203,7 @@ impl Router {
             } else {
                 return Route::Digest;
             };
-            if !human && !self.bot_heard(sender) {
+            if !human && !self.bot_heard(sender, false) {
                 return Route::Digest;
             }
             return Route::Push { kind, wants_reply };
@@ -224,7 +224,7 @@ impl Router {
                 return Route::Digest;
             }
         };
-        if !human && !self.bot_heard(sender) {
+        if !human && !self.bot_heard(sender, kind == "conversation") {
             return Route::Digest;
         }
         // Being addressed starts a conversation, and a human keeps one going.
@@ -237,11 +237,14 @@ impl Router {
     /// Whether what an account that is no human's addresses to the account
     /// is pushed: if the role names it, or if the role names no bots and it
     /// has pushes left. Over its allowance it is kept for the digest; nothing
-    /// is lost.
-    fn bot_heard(&mut self, sender: &str) -> bool {
+    /// is lost. What only passes by (`chatter`: a line of a conversation, a
+    /// reaction) has an allowance of its own, so that it can't use up the one
+    /// for what addresses the account.
+    fn bot_heard(&mut self, sender: &str, chatter: bool) -> bool {
         let cfg = self.cfg.clone();
         match &cfg.bots {
             Some(bots) => bots.iter().any(|b| b == bare(sender)),
+            None if chatter => self.bot_allowed(&format!("{sender} chatter")),
             None => self.bot_allowed(sender),
         }
     }
@@ -264,7 +267,7 @@ impl Router {
         if !(direct || mine || self.engaged(room_id)) {
             return Route::Digest;
         }
-        if !self.cfg.is_human(sender) && !self.bot_heard(sender) {
+        if !self.cfg.is_human(sender) && !self.bot_heard(sender, true) {
             return Route::Digest;
         }
         Route::Push {
@@ -427,11 +430,20 @@ pub(super) mod tests {
         );
         assert_eq!(
             b.route(ME, "!a", "@other:s", false, &said("part of it, 3")),
+            push("conversation", false)
+        );
+        assert_eq!(
+            b.route(ME, "!a", "@other:s", false, &said("part of it, 4")),
             Route::Digest
+        );
+        // What passed by has used up nothing of what addresses the account.
+        assert_eq!(
+            b.route(ME, "!a", "@other:s", false, &said("@me 5")),
+            push("mention", false)
         );
         assert_eq!(
             b.route(ME, "!a", "@bot:s", false, &said("part of it")),
-            Route::Digest
+            push("conversation", false)
         );
         assert_eq!(
             b.route(ME, "!dm2", "@ann:s", true, &said("hi")),
@@ -524,6 +536,13 @@ pub(super) mod tests {
                 b.route(ME, &dm, sender, true, &said("2")),
                 push("direct", human)
             );
+            // And as many of what only passes by.
+            for _ in 0..2 {
+                assert_eq!(
+                    b.route(ME, &room, sender, false, &said("2")),
+                    push("conversation", false)
+                );
+            }
             // Over it, a human still is; another account's goes to the digest:
             // what it addresses to the account, says to it directly, or adds to a conversation.
             for n in 0..3 {
@@ -774,10 +793,10 @@ pub(super) mod tests {
             b.route_reaction("!c", "@bot:s", false, false),
             Route::Digest
         );
-        // And its messages share the count.
+        // What addresses the account is counted apart from them.
         assert_eq!(
             b.route(ME, "!b", "@bot:s", false, &said("@me hi")),
-            Route::Digest
+            push("mention", false)
         );
         // A role hears the bots it names, and no others.
         let mut b = router(&[("MATRIX_BRIDGE_ROLE", "keeper")]);

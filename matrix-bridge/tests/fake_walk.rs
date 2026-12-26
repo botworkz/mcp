@@ -720,14 +720,18 @@ fn check_people(f: &mut Fixture) -> (Client, Client) {
     for n in 0..4 {
         robot.send_text(park, &format!("@{SLOT} and again, number {n}"));
     }
-    let got: Vec<Option<String>> = (0..3)
+    let got: Vec<Option<String>> = (0..4)
         .map(|_| {
             walk.bridge
                 .next(5.0)
                 .map(|g| content(&g).rsplit(' ').next().unwrap().to_string())
         })
         .collect();
-    assert_eq!(got, [Some("0".into()), Some("1".into()), None]);
+    // The line which only named it is counted apart.
+    assert_eq!(
+        got,
+        [Some("0".into()), Some("1".into()), Some("2".into()), None]
+    );
     user.send(
         park,
         json!({"msgtype": "m.text", "body": "for everyone", "m.mentions": {"room": true}}),

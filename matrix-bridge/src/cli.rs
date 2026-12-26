@@ -100,19 +100,42 @@ fn say_through_bridge(cfg: &Config, request: &Value) -> Option<String> {
     Some(answer.trim().to_string())
 }
 
+const SAY_USAGE: &str = "usage: matrix-bridge say [-t TARGET] [-f FILE] [--] [TEXT...]
+Posts TEXT, or what is on stdin, to TARGET (the default room), or FILE with TEXT
+as its caption.";
+
 pub async fn say(cfg: &Config, mut args: &[String]) -> Result<i32, Error> {
     let mut target = cfg.default_room.clone();
     let mut file = None;
-    while let Some(flag) = args.first().filter(|a| *a == "-t" || *a == "-f") {
-        let Some(value) = args.get(1) else {
-            return usage(&format!("{APP} say: {flag} needs a value"));
-        };
-        if flag == "-t" {
-            target = value.clone();
-        } else {
-            file = Some(std::path::absolute(value)?);
+    // What starts with a dash is a flag until `--`: an unknown one is refused,
+    // and never sent as text.
+    while let Some(flag) = args.first().filter(|a| a.starts_with('-')) {
+        match flag.as_str() {
+            "--" => {
+                args = &args[1..];
+                break;
+            }
+            "-h" | "--help" => {
+                println!("{SAY_USAGE}");
+                return Ok(0);
+            }
+            "-t" | "-f" => {
+                let Some(value) = args.get(1) else {
+                    return usage(&format!("{APP} say: {flag} needs a value"));
+                };
+                if flag == "-t" {
+                    target = value.clone();
+                } else {
+                    file = Some(std::path::absolute(value)?);
+                }
+                args = &args[2..];
+            }
+            _ => {
+                return usage(&format!(
+                    "{APP} say: unknown flag {flag} (text which starts with a dash goes after --)"
+                ));
+            }
         }
-        args = &args[2..];
     }
     let text = if !args.is_empty() || file.is_some() {
         args.join(" ")

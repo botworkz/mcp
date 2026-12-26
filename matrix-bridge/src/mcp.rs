@@ -63,7 +63,7 @@ fn tools(cfg: &Config) -> Value {
              "required": ["chat_id", "message_id", "emoji"]}},
         {"name": "room_history",
          "description": described("room_history", "Recent messages you've seen, oldest first, optionally \
-                                                   for one chat. Also clears the pending digest."),
+                                                   for one chat. What it shows leaves the pending digest."),
          "inputSchema": {"type": "object", "properties": {
              "chat_id": param("room_history", "chat_id", "string", None),
              "limit": param("room_history", "limit", "integer", None),

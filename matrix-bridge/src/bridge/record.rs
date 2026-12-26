@@ -1,7 +1,7 @@
 //! What was said: the last messages of every room, for `room_history`, and
 //! the lines that wait for the next digest.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::out::{one_line, sent_at};
 
@@ -70,8 +70,8 @@ pub struct Record {
     /// Ids of the messages in the history: a session that carries on reads
     /// some twice.
     recorded: VecDeque<String>,
-    /// Lines for the next digest.
-    pending: VecDeque<String>,
+    /// Lines for the next digest, each with the id of its message.
+    pending: VecDeque<(Option<String>, String)>,
     /// id -> the room of a message, who sent it (a full id) and the start
     /// of what it says, for the reactions to it and for reacting to it.
     said: HashMap<String, Said>,
@@ -154,16 +154,20 @@ impl Record {
 
     /// The last `limit` messages, of the chat `want` (any case) or of all, one
     /// line each. Whoever reads them has no need of a digest of them: what
-    /// waited for one is dropped.
+    /// waited for one and is among those given is dropped. The rest still
+    /// waits: it has not been read.
     pub fn history(&mut self, limit: usize, want: Option<&str>) -> String {
-        self.pending.clear();
         let want = want.map(str::to_lowercase);
         let rows: Vec<&Row> = self
             .history
             .iter()
             .filter(|r| want.as_ref().is_none_or(|w| r.chat.to_lowercase() == *w))
             .collect();
-        let lines: Vec<String> = rows[rows.len().saturating_sub(limit)..]
+        let given = &rows[rows.len().saturating_sub(limit)..];
+        let read: HashSet<&str> = given.iter().filter_map(|r| r.id.as_deref()).collect();
+        self.pending
+            .retain(|(id, _)| !id.as_deref().is_some_and(|id| read.contains(id)));
+        let lines: Vec<String> = given
             .iter()
             .map(|r| line_at(&r.time, &r.chat, r.id.as_deref(), &r.sender, &r.text))
             .collect();
@@ -187,16 +191,17 @@ impl Record {
         if self.pending.len() == DIGEST_LINES {
             self.pending.pop_front();
         }
-        self.pending.push_back(one_line(&format!(
+        let line = one_line(&format!(
             "[{}] {chat} {}<{sender}> {text}",
             sent_at(ts),
             named(id)
-        )));
+        ));
+        self.pending.push_back((id.map(String::from), line));
     }
 
     /// The digest that is due: what waited for it, which waits no more.
     pub fn digest(&mut self) -> Option<String> {
-        let lines: Vec<String> = self.pending.drain(..).collect();
+        let lines: Vec<String> = self.pending.drain(..).map(|(_, line)| line).collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 }
@@ -271,10 +276,16 @@ mod tests {
         let digest = r.digest().unwrap();
         assert_eq!(digest.lines().count(), DIGEST_LINES);
         assert!(digest.lines().next().unwrap().ends_with("<bot> 3"));
-        // Reading the history drops what waited for a digest.
-        r.for_digest("#a", "bot", "seen", None, None);
-        r.history(10, None);
-        assert_eq!(r.digest(), None);
+        // Reading the history drops what waited for a digest and was read, and
+        // nothing else: not what is older than was asked for, nor another chat's.
+        for (chat, id) in [("#a", "$older"), ("#b", "$other"), ("#a", "$seen")] {
+            r.add(chat, "bot", id, Some(id), None);
+            r.for_digest(chat, "bot", id, Some(id), None);
+        }
+        r.history(1, Some("#a"));
+        let left = r.digest().unwrap();
+        assert!(left.contains("$older") && left.contains("$other"), "{left}");
+        assert!(!left.contains("$seen"), "{left}");
     }
 
     #[test]
