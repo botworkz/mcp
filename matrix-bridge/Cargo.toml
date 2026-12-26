@@ -11,9 +11,12 @@ name = "matrix-bridge"
 path = "src/main.rs"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fancy-regex = "0.21"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
 mime_guess = "2"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
@@ -25,10 +28,9 @@ tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std",
 toml = "1"
 
 [dev-dependencies]
-# The integration tests: a blocking client for the homeserver, and the
-# signal that ends a server they start with them.
-libc = "0.2"
+# The integration tests: a blocking client for the homeserver.
 reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+tokio = { version = "1", features = ["test-util"] }
 
 # As small as it gets without `panic = "abort"`: the bridge catches a panic
 # while it handles an event, skips that event, and goes on.

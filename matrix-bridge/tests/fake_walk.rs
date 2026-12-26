@@ -221,7 +221,7 @@ fn check_bad_events(f: &mut Fixture) {
 }
 
 #[test]
-fn backlog_tools_and_say() {
+fn backlog_and_tools() {
     let mut f = Fixture::new("backlog", false);
     let (user, park) = (&f.user, f.park.clone());
     f.walk.start_ready(user, &park);
@@ -229,7 +229,6 @@ fn backlog_tools_and_say() {
     let direct = check_backlog(&mut f);
     check_tools(&mut f, &direct);
     check_differences(&mut f, &direct);
-    check_say(&mut f);
 }
 
 /// What is sent while the bridge is down is delivered. (What is sent while
@@ -592,89 +591,6 @@ fn check_differences(f: &mut Fixture, direct: &str) {
 }
 
 /// Posting from a shell: through the running bridge, and without one.
-fn check_say(f: &mut Fixture) {
-    let (walk, user, park) = (&mut f.walk, &f.user, f.park.as_str());
-    let commons = walk.commons.clone();
-    let name = walk.user.clone();
-    let private = walk.private.clone();
-    let sock = walk.home().join(format!("matrix-bridge-{SLOT}.sock"));
-    assert_eq!(mode(&sock), 0o600, "others can post through the bridge");
-    assert_eq!(
-        walk.run(&["say", "from", "a", "shell"], &[], None, 0),
-        format!("ok: sent to {commons}\n")
-    );
-    assert_eq!(user.last_body(park, &walk.slot_id), "from a shell");
-    assert_eq!(
-        walk.run(&["say", "-t", "#sig-test"], &[], Some("from a pipe\n"), 0),
-        "ok: sent to #sig-test\n"
-    );
-    assert_eq!(
-        user.last_body(&user.room_named("sig-test"), &walk.slot_id)
-            .trim(),
-        "from a pipe"
-    );
-    let path = walk.home().join("real.png").display().to_string();
-    let said = walk.run(
-        &["say", "-f", &path, "-t", &name, "its caption"],
-        &[],
-        None,
-        0,
-    );
-    assert_eq!(said, format!("ok: posted real.png to @{name}\n"));
-    let refused = walk.run_full(&["say", "-t", &private, "x"], &[], None);
-    assert!(
-        refused.status == 1 && refused.stdout == format!("error: you're not in {private}\n"),
-        "{} {} {}",
-        refused.status,
-        refused.stdout,
-        refused.stderr
-    );
-    assert!(
-        walk.run(&["say"], &[], Some(""), 2)
-            .contains("nothing to say")
-    );
-    assert!(
-        walk.run(&["say", "-t"], &[], None, 2)
-            .contains("needs a value")
-    );
-    // What the bridge said for the shell is in its history.
-    assert!(
-        walk.bridge
-            .tool("room_history", json!({"chat_id": commons, "limit": 1}))
-            .ends_with(&format!("<@{SLOT}> from a shell"))
-    );
-    step("say posts through the running bridge");
-
-    walk.bridge.stop();
-    let env = [("MATRIX_BRIDGE_NICK", ""), ("MATRIX_BRIDGE_ACCOUNT", SLOT)];
-    assert_eq!(
-        walk.run(&["say", "with", "no", "bridge"], &env, None, 0),
-        format!("ok: sent to {commons}\n")
-    );
-    assert_eq!(user.last_body(park, &walk.slot_id), "with no bridge");
-    assert_eq!(
-        walk.run(
-            &["say", "-t", &name, "to you, with no bridge"],
-            &env,
-            None,
-            0
-        ),
-        format!("ok: sent to {name}\n")
-    );
-    assert!(
-        walk.run(&["say", "-t", "somebody", "x"], &env, None, 1)
-            .contains("direct messages only go to")
-    );
-    assert!(
-        walk.run(&["say", "x"], &[("MATRIX_BRIDGE_NICK", "")], None, 1)
-            .contains("no account")
-    );
-    walk.bridge.start();
-    user.send_text(park, &format!("@{SLOT} back?"));
-    walk.bridge.expect("back?", "mention");
-    step("say posts as an account when no bridge runs");
-}
-
 #[test]
 fn people_and_timers() {
     let mut f = Fixture::new("people", false);
@@ -1034,7 +950,7 @@ fn encrypted() {
     assert_eq!(rooms.len(), 2, "{rooms:?}");
     let plain = rooms[1].as_str().unwrap().to_string();
     assert_eq!(me.last_body(&plain, &walk.slot_id), "one");
-    walk.run(&["say", "-t", &to, "two"], &[], None, 0);
+    reply("two");
     assert_eq!(me.last_body(&plain, &walk.slot_id), "two");
 
     // The next bridge knows that it was said.

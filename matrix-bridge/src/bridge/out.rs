@@ -12,8 +12,13 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::error::Error;
 
-/// Writes one JSON-RPC message to the session.
+/// Writes one JSON-RPC message to the session, or over HTTP keeps it for the
+/// one that has delivery.
 pub fn emit(message: &Value) -> std::io::Result<()> {
+    if let Some(desk) = crate::http::get() {
+        desk.push(message.to_string());
+        return Ok(());
+    }
     emit_line(&message.to_string())
 }
 

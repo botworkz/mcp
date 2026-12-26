@@ -662,8 +662,13 @@ impl Bridge {
 
     async fn auto_ack(&self, room_id: &str, thread: Option<String>) {
         tokio::time::sleep(Duration::from_secs(self.cfg.ack as u64)).await;
+        let state = if crate::http::away() {
+            "is not connected"
+        } else {
+            "is busy"
+        };
         let text = format!(
-            "[auto] {} is busy; your message is queued and it will answer when it can.",
+            "[auto] {} {state}; your message is queued and it will answer when it can.",
             self.cfg.nick
         );
         let Some(client) = self.st().client.clone() else {
@@ -682,6 +687,32 @@ impl Bridge {
                 self.record_mine(room_id, &client.me, &text, &id, thread.as_deref());
             }
             Err(e) => log_err(format!("auto-ack failed: {e}")),
+        }
+    }
+
+    /// Says that no session has been there for a while, or that one is there
+    /// again: in the log, and to whom the config names.
+    pub async fn say_away(&self, away: bool) {
+        let nick = &self.cfg.nick;
+        let text = if away {
+            format!(
+                "[auto] {nick}'s session is not connected: what is said to it waits until it is."
+            )
+        } else {
+            format!("[auto] {nick}'s session is connected again.")
+        };
+        log_err(&text);
+        if self.cfg.away_to.is_empty() {
+            return;
+        }
+        let said = async {
+            self.wait_ready().await?;
+            let room = self.target_room(&self.cfg.away_to).await?;
+            let client = self.client()?;
+            client.send_auto(&room, &text, "away", None).await
+        };
+        if let Err(e) = said.await {
+            log_err(format!("can't say that to {}: {e}", self.cfg.away_to));
         }
     }
 }

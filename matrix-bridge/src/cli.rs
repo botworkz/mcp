@@ -1,8 +1,7 @@
 //! The commands besides `mcp`: accounts, rooms, posting from a shell, and
 //! the log of every room.
 
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -77,115 +76,6 @@ pub async fn setup(cfg: &Config, args: &[String]) -> Result<i32, Error> {
             made["room_id"].as_str().unwrap_or("")
         );
     }
-    Ok(0)
-}
-
-/// Asks the running bridge of this name to post, if there is one.
-fn say_through_bridge(cfg: &Config, request: &Value) -> Option<String> {
-    let path = cfg.socket();
-    if cfg.nick.is_empty() || !path.exists() {
-        return None;
-    }
-    let mut stream = UnixStream::connect(path).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(60)))
-        .ok()?;
-    stream.write_all(request.to_string().as_bytes()).ok()?;
-    stream.shutdown(std::net::Shutdown::Write).ok()?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).ok()?;
-    Some(answer.trim().to_string())
-}
-
-const SAY_USAGE: &str = "usage: matrix-bridge say [-t TARGET] [-f FILE] [--] [TEXT...]
-Posts TEXT, or what is on stdin, to TARGET (the default room), or FILE with TEXT
-as its caption.";
-
-pub async fn say(cfg: &Config, mut args: &[String]) -> Result<i32, Error> {
-    let mut target = cfg.default_room.clone();
-    let mut file = None;
-    // What starts with a dash is a flag until `--`: an unknown one is refused,
-    // and never sent as text.
-    while let Some(flag) = args.first().filter(|a| a.starts_with('-')) {
-        match flag.as_str() {
-            "--" => {
-                args = &args[1..];
-                break;
-            }
-            "-h" | "--help" => {
-                println!("{SAY_USAGE}");
-                return Ok(0);
-            }
-            "-t" | "-f" => {
-                let Some(value) = args.get(1) else {
-                    return usage(&format!("{APP} say: {flag} needs a value"));
-                };
-                if flag == "-t" {
-                    target = value.clone();
-                } else {
-                    file = Some(std::path::absolute(value)?);
-                }
-                args = &args[2..];
-            }
-            _ => {
-                return usage(&format!(
-                    "{APP} say: unknown flag {flag} (text which starts with a dash goes after --)"
-                ));
-            }
-        }
-    }
-    let text = if !args.is_empty() || file.is_some() {
-        args.join(" ")
-    } else {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        text
-    };
-    if file.is_none() && text.trim().is_empty() {
-        return usage(&format!("{APP} say: nothing to say"));
-    }
-    let request = json!({"target": target, "text": text, "file": file});
-    if let Some(answer) = say_through_bridge(cfg, &request) {
-        println!("{answer}");
-        return Ok(if answer.starts_with("ok") { 0 } else { 1 });
-    }
-    let name = if cfg.nick.is_empty() {
-        cfg.account.as_deref().unwrap_or("")
-    } else {
-        &cfg.nick
-    };
-    if name.is_empty() {
-        eprintln!("{APP} say: no account (set MATRIX_BRIDGE_ACCOUNT)");
-        return Ok(1);
-    }
-    let client = Client::new(cfg, load_creds(cfg, name)?)?;
-    let room = if target.starts_with('#') {
-        client.resolve(&cfg.full_alias(&target)).await?
-    } else if target.starts_with('!') {
-        target.clone()
-    } else {
-        let peer = cfg.user_id(&target);
-        if !cfg.is_human(&peer) {
-            eprintln!(
-                "{APP} say: direct messages only go to {}",
-                cfg.human_names().join(" or ")
-            );
-            return Ok(1);
-        }
-        client.dm_room(&peer).await?
-    };
-    match &file {
-        Some(file) => client.send_image(&room, file, text.trim(), None).await?,
-        None => {
-            client
-                .send_text(cfg, &room, text.trim_end_matches('\n'), &[], None)
-                .await?
-        }
-    };
-    println!("ok: sent to {target}");
     Ok(0)
 }
 

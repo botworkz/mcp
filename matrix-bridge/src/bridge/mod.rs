@@ -45,7 +45,7 @@ use router::Router;
 
 pub use health::backoff;
 use health::{Following, Health, Next};
-pub use out::{emit_line, guarded, local_time, one_line};
+pub use out::{emit_line, local_time, one_line};
 pub use place::usable;
 
 struct State_ {
@@ -377,6 +377,11 @@ impl Bridge {
         self.handle(&client, &now, true, following.resumed(), cfg.backlog)
             .await?;
         let mut at = since.clone().unwrap_or_else(|| now.next_batch.clone());
+        if since.is_none() {
+            // Also a first bridge that ends before anybody took what it had
+            // has the next one go on from here.
+            self.save_since(&client.me, &at);
+        }
         *since = Some(at.clone());
         // What the bridge before this one had dealt with, if it stopped at this
         // place: a message that a sync passed over just before is then found.
@@ -451,6 +456,11 @@ impl Bridge {
             // the sync has, and comes first.
             self.recover(&client, &r).await?;
             self.handle(&client, &r, false, false, limit).await?;
+            // Over HTTP there may be no session to take it. Until one has it
+            // the place stays where it is, so that a bridge that starts
+            // meanwhile is given it again, and nothing more is pulled: the
+            // homeserver keeps the rest.
+            crate::http::taken().await;
             self.after_sync(&client, &r, &mut at).await;
             *since = Some(at.clone());
         }
@@ -463,6 +473,8 @@ impl Bridge {
         }
         loop {
             tokio::time::sleep(Duration::from_secs(self.cfg.digest as u64)).await;
+            // A digest is made for someone: it is gone from the record then.
+            crate::http::listened_to().await;
             let Some(digest) = self.st().record.digest() else {
                 continue;
             };
@@ -475,6 +487,7 @@ impl Bridge {
 
 #[cfg(test)]
 mod tests {
+    use super::out::guarded;
     use super::*;
 
     #[tokio::test]

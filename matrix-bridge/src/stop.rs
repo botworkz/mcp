@@ -76,11 +76,14 @@ impl Stops {
                 log_err("stopping with a call not answered");
             }
         };
-        // Held until the end, so that no other delivery is begun.
+        // Held until the end, so that no other delivery is begun. One that
+        // nobody is there to take isn't waited for: its place isn't saved, and
+        // the next bridge gives it.
         let delivery = async {
             tokio::select! {
                 biased;
                 held = bridge.busy.lock() => Some(held),
+                () = crate::http::unheard() => None,
                 () = tokio::time::sleep(DELIVERY) => {
                     log_err("stopping in a delivery: the next bridge gives it again");
                     None

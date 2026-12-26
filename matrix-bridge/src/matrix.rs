@@ -619,16 +619,16 @@ impl Client {
         Ok((self.send(room_id, &content).await?, body))
     }
 
-    /// Posts a file: as an image if it is one.
+    /// Posts a file, the `data` that was read from `path`: as an image if it is
+    /// one.
     pub async fn send_image(
         &self,
         room_id: &str,
         path: &Path,
+        data: &[u8],
         caption: &str,
         relates: Option<&Value>,
     ) -> Result<String, Error> {
-        let data =
-            std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         let size = data.len();
         let mime = mime_guess::from_path(path)
             .first_raw()
@@ -642,7 +642,7 @@ impl Client {
             &self.url,
             Method::POST,
             &upload,
-            Body::Raw(&data, mime),
+            Body::Raw(data, mime),
             Some(&self.token),
             TIMEOUT,
         )
