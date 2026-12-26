@@ -870,10 +870,12 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
         || "no busy note was posted".into(),
         || user.last_body(park, &walk.slot_id) == note,
     );
-    assert_eq!(
-        user.last(park, &walk.slot_id, 1)[0]["m.mentions"],
-        json!({"user_ids": [user.me]})
-    );
+    // A notice, mentioning nobody and marked as the bridge's: people see it,
+    // no session is pushed it.
+    let posted = user.last(park, &walk.slot_id, 1)[0].clone();
+    assert_eq!(posted["msgtype"], "m.notice", "{posted}");
+    assert_eq!(posted["m.mentions"], json!({}), "{posted}");
+    assert_eq!(posted["org.example.auto"], "busy", "{posted}");
     // No second one until it has answered.
     user.send_text(park, &format!("@{SLOT} still busy?"));
     walk.bridge.expect("still busy?", "mention");
@@ -897,6 +899,36 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
         || user.last_body(park, &walk.slot_id) == note,
     );
     step("a mention that isn't answered gets one busy note");
+
+    // Another bridge's busy note (another agent's account) isn't pushed,
+    // though it names this account: it is in the digest, and the history.
+    let other = format!("[auto] pal is busy; your message is queued, @{SLOT}");
+    let marked = |body: &str| {
+        json!({"msgtype": "m.notice", "body": body,
+               "m.mentions": {"user_ids": [walk.slot_id]}, "org.example.auto": "busy"})
+    };
+    agent.send(park, marked(&other));
+    let got = walk.bridge.next(8.0).expect("no digest came");
+    assert_eq!(got["meta"], json!({"kind": "digest"}), "{got}");
+    assert!(
+        got["content"].as_str().unwrap_or_default().contains(&other),
+        "{got}"
+    );
+    assert!(
+        walk.bridge
+            .tool("room_history", json!({"chat_id": commons, "limit": 3}))
+            .contains(&other),
+        "not in room_history"
+    );
+    // A human's account isn't a bridge: the marker is no reason to keep what
+    // a person says from the session.
+    user.send(
+        park,
+        marked(&format!("@{SLOT} marked, but said by a person")),
+    );
+    walk.bridge
+        .expect("marked, but said by a person", "mention");
+    step("another bridge's busy note is in the digest and the history, never pushed");
 
     walk.bridge.stop();
     walk.bridge
@@ -936,6 +968,88 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
         walk.bridge.env.insert(k.into(), v.into());
     }
     walk.bridge.start();
+}
+
+/// A person's client may make a direct chat encrypted. The bridge can't read
+/// it: it says so once, there and to the session, and answers elsewhere.
+#[test]
+fn encrypted() {
+    let mut f = Fixture::new("encrypted", false);
+    let (user, park) = (&f.user, f.park.clone());
+    f.walk.start_ready(user, &park);
+    let me = f.account(SLOT);
+    let (walk, user) = (&mut f.walk, &f.user);
+    let chat = user.create_room(json!({
+        "is_direct": true, "invite": [walk.slot_id], "preset": "trusted_private_chat",
+        "initial_state": [{"type": "m.room.encryption",
+                           "content": {"algorithm": "m.megolm.v1.aes-sha2"}}]}));
+    walk.bridge.expect("invited you to", "invite");
+    walk.bridge
+        .expect("is encrypted: nothing said there can be read", "digest");
+    let notes = |room: &str| {
+        let last = user.last(room, &walk.slot_id, 9);
+        last.iter()
+            .filter(|c| c["org.example.auto"] == "encrypted")
+            .count()
+    };
+    let note = user.last_body(&chat, &walk.slot_id);
+    assert!(note.contains("can't read encrypted messages"), "{note}");
+    assert!(
+        note.contains(&format!("Write to it in {}, ", walk.commons)),
+        "{note}"
+    );
+    let secret = |n: u32| {
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/m.room.encrypted/secret-{n}",
+            chat.replace('!', "%21").replace(':', "%3A")
+        );
+        user.call("PUT", &path, Some(&json!({"ciphertext": "x"})));
+    };
+    secret(1);
+    walk.bridge.nothing(3.0);
+    assert_eq!(notes(&chat), 1);
+
+    // What the session says to the person goes to a chat of its own, which is
+    // the same one from then on, from a shell too.
+    let direct = || {
+        let path = format!(
+            "/_matrix/client/v3/user/{}/account_data/m.direct",
+            me.me.replace('@', "%40").replace(':', "%3A")
+        );
+        me.call("GET", &path, None)[&user.me]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(direct(), [json!(chat)]);
+    let to = walk.user.clone();
+    let mut reply = |text: &str| {
+        let said = walk
+            .bridge
+            .tool("reply", json!({"chat_id": to, "text": text}));
+        assert!(said.starts_with("sent to"), "{said}");
+    };
+    reply("one");
+    let rooms = direct();
+    assert_eq!(rooms.len(), 2, "{rooms:?}");
+    let plain = rooms[1].as_str().unwrap().to_string();
+    assert_eq!(me.last_body(&plain, &walk.slot_id), "one");
+    walk.run(&["say", "-t", &to, "two"], &[], None, 0);
+    assert_eq!(me.last_body(&plain, &walk.slot_id), "two");
+
+    // The next bridge knows that it was said.
+    walk.bridge.stop();
+    secret(2);
+    walk.bridge.start();
+    walk.bridge.nothing(5.0);
+    assert_eq!(notes(&chat), 1);
+    let said = walk
+        .bridge
+        .tool("reply", json!({"chat_id": to, "text": "three"}));
+    assert!(said.starts_with("sent to"), "{said}");
+    assert_eq!(me.last_body(&plain, &walk.slot_id), "three");
+    assert_eq!(direct().len(), 2);
+    step("an encrypted chat is told once that it can't be read, and is not answered in");
 }
 
 #[test]

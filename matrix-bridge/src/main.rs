@@ -12,6 +12,7 @@ mod handled;
 mod matrix;
 mod mcp;
 mod rooms;
+mod stop;
 
 use std::sync::Arc;
 

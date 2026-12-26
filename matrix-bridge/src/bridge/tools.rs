@@ -110,10 +110,14 @@ impl Bridge {
             }
             {
                 let st = self.st();
-                if let Some(room) = st.router.last_dm(&peer).filter(|r| st.joined.contains(*r)) {
+                // Not an encrypted one: no answer in it could be read.
+                let readable = |room: &str| !st.rooms.encrypted.contains(room);
+                let last = st.router.last_dm(&peer);
+                if let Some(room) = last.filter(|r| st.joined.contains(*r) && readable(r)) {
                     return Ok(room.to_string());
                 }
-                if let Some((room, _)) = st.rooms.direct.iter().find(|(_, p)| **p == peer) {
+                let mut direct = st.rooms.direct.iter();
+                if let Some((room, _)) = direct.find(|(r, p)| **p == peer && readable(r)) {
                     return Ok(room.clone());
                 }
             }
@@ -220,7 +224,7 @@ impl Bridge {
             .filter_map(|v| serde_json::from_value::<crate::events::Event>(v).ok())
             .filter(|e| e.is("m.room.message"))
             .filter_map(|e| {
-                let msg = crate::events::Message::read(&e.content).ok()?;
+                let msg = crate::events::Message::read(&e.content, &self.cfg.mark).ok()?;
                 let id = e.event_id.as_deref();
                 let sender = e.sender.clone().unwrap_or_default();
                 let text = super::record::in_thread((id != Some(root)).then_some(root), &msg.body);
@@ -240,6 +244,27 @@ impl Bridge {
         })
     }
 
+    /// Where a post goes in `room`, from its `thread` and `reply_to`: the root
+    /// of the thread it is in, if any, and its `m.relates_to`.
+    async fn placed(
+        &self,
+        room: &str,
+        thread: Option<String>,
+        reply_to: Option<String>,
+    ) -> Result<(Option<String>, Option<Value>), Error> {
+        let thread = match thread.map(|t| self.named(&t, room)).transpose()? {
+            Some(id) => Some(self.root_of(room, id).await?),
+            None => None,
+        };
+        let reply_to = reply_to.map(|r| self.named(&r, room)).transpose()?;
+        let relates = match (&thread, &reply_to) {
+            (Some(root), reply_to) => Some(self.in_thread_of(root, reply_to.as_deref())),
+            (None, Some(to)) => Some(json!({"m.in_reply_to": {"event_id": to}})),
+            (None, None) => None,
+        };
+        Ok((thread, relates))
+    }
+
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<String, Error> {
         let chat_id = || match args.get("chat_id") {
             Some(v) if truthy(v) => text_of(Some(v)),
@@ -249,18 +274,15 @@ impl Bridge {
             "reply" => {
                 let thread = maybe_id("thread", args.get("thread"))?;
                 let reply_to = maybe_id("reply_to", args.get("reply_to"))?;
+                let also = args.get("also_channel").is_some_and(truthy);
+                if also && thread.is_none() {
+                    return Err(Error::Other(
+                        "also_channel is for a post in a thread: give thread too".into(),
+                    ));
+                }
                 self.wait_ready().await?;
                 let room = self.target_room(&chat_id()).await?;
-                let thread = match thread.map(|t| self.named(&t, &room)).transpose()? {
-                    Some(id) => Some(self.root_of(&room, id).await?),
-                    None => None,
-                };
-                let reply_to = reply_to.map(|r| self.named(&r, &room)).transpose()?;
-                let relates = match (&thread, &reply_to) {
-                    (Some(root), reply_to) => Some(self.in_thread_of(root, reply_to.as_deref())),
-                    (None, Some(to)) => Some(json!({"m.in_reply_to": {"event_id": to}})),
-                    (None, None) => None,
-                };
+                let (thread, relates) = self.placed(&room, thread, reply_to).await?;
                 self.before_send(&room, thread.as_deref());
                 let text = text_of(args.get("text"));
                 let client = self.client()?;
@@ -271,30 +293,61 @@ impl Bridge {
                 if let Some(root) = &thread {
                     self.st().router.in_thread(root, &id);
                 }
-                let place = match &thread {
+                let mut place = match &thread {
                     Some(root) => format!(" (thread {})", super::record::short_id(root)),
                     None => String::new(),
                 };
+                if let (true, Some(root)) = (also, &thread) {
+                    let pointer = client
+                        .send_pointer(&self.cfg, &room, root, &id, &text)
+                        .await;
+                    match pointer {
+                        Ok((pid, line)) => {
+                            // As it was sent: the start of the post and the link.
+                            self.record_mine(&room, &client.me, &line, &pid, None);
+                            place.push_str(", and pointed to in the room");
+                        }
+                        Err(e) => {
+                            place.push_str(&format!(", but the line in the room failed: {e}"))
+                        }
+                    }
+                }
                 Ok(format!("sent to {}{place}", self.room_name(&room)))
             }
             "post_image" => {
+                let thread = maybe_id("thread", args.get("thread"))?;
+                let reply_to = maybe_id("reply_to", args.get("reply_to"))?;
                 self.wait_ready().await?;
                 let room = self.target_room(&chat_id()).await?;
                 let path = match args.get("path") {
                     Some(p) if !p.is_null() => expand(&text_of(Some(p))),
                     _ => return Err(Error::Other("no path".into())),
                 };
-                self.before_send(&room, None);
+                let (thread, relates) = self.placed(&room, thread, reply_to).await?;
+                self.before_send(&room, thread.as_deref());
                 let client = self.client()?;
                 let id = client
-                    .send_image(&room, &path, &text_of(args.get("caption")))
+                    .send_image(
+                        &room,
+                        &path,
+                        &text_of(args.get("caption")),
+                        relates.as_ref(),
+                    )
                     .await?;
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.record_mine(&room, &client.me, &format!("[image {name}]"), &id, None);
-                Ok(format!("posted {name} to {}", self.room_name(&room)))
+                let line = format!("[image {name}]");
+                self.record_mine(&room, &client.me, &line, &id, thread.as_deref());
+                let place = match &thread {
+                    Some(root) => {
+                        self.st().router.in_thread(root, &id);
+                        format!(" (thread {})", super::record::short_id(root))
+                    }
+                    None => String::new(),
+                };
+                Ok(format!("posted {name} to {}{place}", self.room_name(&room)))
             }
             "react" => {
                 let id = message_id(args.get("message_id"))?;

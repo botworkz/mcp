@@ -50,6 +50,8 @@ struct State {
     aliases: HashMap<String, String>,
     /// user -> type -> (position, content)
     account_data: HashMap<String, indexmap::IndexMap<String, (u64, Value)>>,
+    /// (user, room, type) -> content
+    room_data: HashMap<(String, String, String), Value>,
     /// id -> (bytes, content type)
     media: HashMap<String, (Vec<u8>, String)>,
 }
@@ -240,6 +242,10 @@ fn create_room(shared: &Shared, st: &mut State, user: &str, body: &Value) -> Rep
             st,
             state_event("m.room.topic", "", user, json!({"topic": topic})),
         );
+    }
+    for e in body["initial_state"].as_array().into_iter().flatten() {
+        let kind = e["type"].as_str().unwrap();
+        add(st, state_event(kind, "", user, e["content"].clone()));
     }
     let direct = body["is_direct"].as_bool().unwrap_or(false);
     for invitee in body["invite"].as_array().into_iter().flatten() {
@@ -520,6 +526,34 @@ fn handle(shared: &Shared, r: &Request) -> Reply {
                 .filter(|room_id| st.joined(&user, room_id))
                 .collect();
             Reply::json(200, &json!({"joined_rooms": joined}))
+        }
+        // An account's data for one room, which no sync here gives.
+        (
+            _,
+            [
+                "_matrix",
+                "client",
+                "v3",
+                "user",
+                owner,
+                "rooms",
+                room_id,
+                "account_data",
+                kind,
+            ],
+        ) => {
+            if *owner != user {
+                return forbidden();
+            }
+            let key = (user.clone(), room_id.to_string(), kind.to_string());
+            if method == "PUT" {
+                st.room_data.insert(key, body);
+                return Reply::json(200, &json!({}));
+            }
+            match st.room_data.get(&key) {
+                Some(content) => Reply::json(200, content),
+                None => error(404, "M_NOT_FOUND", "Room account data not found"),
+            }
         }
         (
             _,

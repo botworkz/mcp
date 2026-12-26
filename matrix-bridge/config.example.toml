@@ -48,6 +48,10 @@ server_name = "matrix-bridge"   # the MCP server's name
 # notifications/<channel>. Claude Code's is "claude/channel". With none,
 # nothing is pushed and only the tools answer.
 channel = "claude/channel"
+# What the names of the bridge's own keys in its events begin with, as a domain
+# you own the other way round. The same for all bridges on a server, so that
+# they know each other's lines. "matrix-bridge" if there is none.
+mark = "org.example"
 default_room = "#lobby"         # where `say` and a reply with no chat_id go
 digest = 900        # seconds between digests of what wasn't pushed; 0 for none
 engaged = 600       # seconds a conversation lasts after a mention or a reply

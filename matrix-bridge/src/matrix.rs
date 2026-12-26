@@ -192,7 +192,22 @@ pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Refuses an account whose file is a link: something else keeps it, and
+/// writing here would put a real file, a copy of the token, in the link's
+/// place. Asked before the homeserver is, so no login is made and then lost.
+pub fn own_creds(cfg: &Config, name: &str) -> Result<(), Error> {
+    let path = creds_path(cfg, name);
+    if path.is_symlink() {
+        return Err(Error::Other(format!(
+            "{} is a link: this account is kept where it points, and is changed there",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn save_creds(cfg: &Config, name: &str, creds: &Creds) -> Result<(), Error> {
+    own_creds(cfg, name)?;
     let text = serde_json::to_string(creds).expect("credentials are text");
     Ok(write_private(&creds_path(cfg, name), &text)?)
 }
@@ -274,6 +289,7 @@ pub async fn register(
 
 pub async fn login(cfg: &Config, name: &str, password: &str) -> Result<Value, Error> {
     cfg.need_server()?;
+    own_creds(cfg, name)?;
     let body = json!({
         "type": "m.login.password",
         "identifier": {"type": "m.id.user", "user": name},
@@ -312,6 +328,7 @@ pub async fn creds_for(cfg: &Config, name: &str, auto_register: bool) -> Result<
     if !auto_register || creds_path(cfg, name).exists() {
         return load_creds(cfg, name);
     }
+    own_creds(cfg, name)?;
     let token = first_token(cfg)?;
     let password = password(18)?;
     let creds = creds_from(&register(cfg, name, &password, &token).await?, &password)?;
@@ -326,6 +343,8 @@ pub struct Client {
     token: String,
     /// The account's full user id.
     pub me: String,
+    /// What the keys of its own begin with (`bridge.mark`).
+    mark: String,
     txn: AtomicU64,
 }
 
@@ -336,6 +355,7 @@ impl Client {
             url: cfg.url.clone(),
             token: creds.access_token,
             me: creds.user_id,
+            mark: cfg.mark.clone(),
             txn: AtomicU64::new(0),
         })
     }
@@ -539,12 +559,73 @@ impl Client {
         self.send(room_id, &content).await
     }
 
+    /// Posts one of the bridge's automatic lines: a notice that mentions
+    /// nobody, marked as `kind` under `events::auto_key`, so that no bridge pushes
+    /// it to its session. People in the room still see it. `relates` is as
+    /// for `send_text`.
+    pub async fn send_auto(
+        &self,
+        room_id: &str,
+        text: &str,
+        kind: &str,
+        relates: Option<&Value>,
+    ) -> Result<String, Error> {
+        let mut content = json!({
+            "msgtype": "m.notice", "body": format::plain(text),
+            "format": "org.matrix.custom.html", "formatted_body": format::to_html(text),
+            "m.mentions": {},
+            (crate::events::auto_key(&self.mark)): kind,
+        });
+        if let Some(relates) = relates {
+            content["m.relates_to"] = relates.clone();
+        }
+        self.send(room_id, &content).await
+    }
+
+    /// Posts a line in the room that points to `event`, a message of the
+    /// thread of `root`: the start of `text` and a link to it. It mentions
+    /// nobody, as the message itself named whoever it names, and it is marked
+    /// under `events::pointer_key` so that a bridge whose account is in the
+    /// thread keeps it for the digest. Gives its id and its body.
+    pub async fn send_pointer(
+        &self,
+        cfg: &Config,
+        room_id: &str,
+        root: &str,
+        event: &str,
+        text: &str,
+    ) -> Result<(String, String), Error> {
+        let link = format!(
+            "https://matrix.to/#/{room_id}/{event}?via={}",
+            cfg.server_name
+        );
+        let start = format::start_of(
+            text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""),
+            120,
+        );
+        let body = format!("↳ in a thread: {start} {link}");
+        let content = json!({
+            "msgtype": "m.text",
+            "body": body,
+            "format": "org.matrix.custom.html",
+            "formatted_body": format!(
+                "↳ <a href=\"{}\">in a thread</a>: {}",
+                format::escape(&link, true),
+                format::escape(&start, false)
+            ),
+            "m.mentions": {},
+            (crate::events::pointer_key(&self.mark)): {"root": root, "event": event},
+        });
+        Ok((self.send(room_id, &content).await?, body))
+    }
+
     /// Posts a file: as an image if it is one.
     pub async fn send_image(
         &self,
         room_id: &str,
         path: &Path,
         caption: &str,
+        relates: Option<&Value>,
     ) -> Result<String, Error> {
         let data =
             std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
@@ -567,12 +648,15 @@ impl Client {
         )
         .await?;
         let mxc = field(&as_json(response).await?, "content_uri")?;
-        let content = json!({
+        let mut content = json!({
             "msgtype": if mime.starts_with("image/") { "m.image" } else { "m.file" },
             "body": if caption.is_empty() { &name } else { caption },
             "filename": name, "url": mxc,
             "info": {"mimetype": mime, "size": size},
         });
+        if let Some(relates) = relates {
+            content["m.relates_to"] = relates.clone();
+        }
         self.send(room_id, &content).await
     }
 
@@ -725,7 +809,53 @@ impl Client {
             .map(|_| ())
     }
 
-    /// The direct room with peer, made if there's none.
+    /// Whether a room is encrypted, as its state says.
+    async fn encrypted(&self, room_id: &str) -> Result<bool, Error> {
+        self.there(&format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.encryption",
+            q(room_id)
+        ))
+        .await
+    }
+
+    /// Whether the server has something at `path`.
+    async fn there(&self, path: &str) -> Result<bool, Error> {
+        match self.get(path).await {
+            Ok(_) => Ok(true),
+            Err(Error::Matrix { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Where the account keeps that a room was told it can't be read.
+    fn told_path(&self, room_id: &str) -> String {
+        format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/account_data/{}",
+            q(&self.me),
+            q(room_id),
+            q(&format!("{}.told_encrypted", self.mark))
+        )
+    }
+
+    /// Whether a bridge of the account has told an encrypted room that it
+    /// can't be read.
+    pub async fn told_encrypted(&self, room_id: &str) -> Result<bool, Error> {
+        self.there(&self.told_path(room_id)).await
+    }
+
+    /// Keeps that the room was told.
+    pub async fn tell_encrypted(&self, room_id: &str) -> Result<(), Error> {
+        self.send_json(
+            Method::PUT,
+            &self.told_path(room_id),
+            &json!({"told": true}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The direct room with peer, made if there's none. An encrypted one is
+    /// none: no answer in it could be read.
     pub async fn dm_room(&self, peer: &str) -> Result<String, Error> {
         let direct = self.direct_rooms().await;
         let joined = self.get("/_matrix/client/v3/joined_rooms").await?;
@@ -741,7 +871,7 @@ impl Client {
             .flatten()
             .filter_map(Value::as_str)
         {
-            if joined.contains(&room) {
+            if joined.contains(&room) && !self.encrypted(room).await? {
                 return Ok(room.to_string());
             }
         }

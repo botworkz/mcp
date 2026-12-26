@@ -66,6 +66,15 @@ impl Bridge {
         for room_id in &r.rooms.leave {
             self.st().joined.remove(room_id);
         }
+        for room_id in r.rooms.join.keys() {
+            match guarded(self.say_encrypted(client, room_id)).await {
+                Err(panic) => faulty(format!("that {room_id} is encrypted"), panic),
+                Ok(Err(Error::Gone)) => return Err(Error::Gone),
+                // Said at the next thing that comes from the room.
+                Ok(Err(e)) => log_err(format!("can't say that {room_id} is encrypted: {e}")),
+                Ok(Ok(())) => {}
+            }
+        }
         for (room_id, room) in &r.rooms.join {
             // Each event is read by itself: one that can't be costs only itself.
             let events: Vec<Result<Event, String>> = room
@@ -152,6 +161,46 @@ impl Bridge {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Says of an encrypted room that nothing in it can be read: in the room,
+    /// and to the session. Once: the account's data for the room keeps that it
+    /// was, for the bridges after this one.
+    async fn say_encrypted(&self, client: &Client, room_id: &str) -> Result<(), Error> {
+        let name = {
+            let st = self.st();
+            if self.passive
+                || !st.rooms.encrypted.contains(room_id)
+                || st.told_encrypted.contains(room_id)
+            {
+                return Ok(());
+            }
+            st.rooms.name(room_id)
+        };
+        if !client.told_encrypted(room_id).await? {
+            let elsewhere: Vec<String> = self
+                .cfg
+                .rooms
+                .iter()
+                .filter(|r| r.autojoin)
+                .map(|r| format!("#{}, ", r.alias))
+                .collect();
+            let text = format!(
+                "[auto] This room is encrypted, and {} can't read encrypted messages: nothing \
+                 said here reaches it. Write to it in {}or in a chat that it starts.",
+                self.cfg.nick,
+                elsewhere.concat()
+            );
+            client.send_auto(room_id, &text, "encrypted", None).await?;
+            self.st().told_encrypted.insert(room_id.to_string());
+            self.tell(&format!(
+                "{name} is encrypted: nothing said there can be read or is delivered, and the \
+                 room was told so. A message to a person goes to a chat that isn't"
+            ))?;
+            client.tell_encrypted(room_id).await?;
+        }
+        self.st().told_encrypted.insert(room_id.to_string());
         Ok(())
     }
 
@@ -243,7 +292,10 @@ impl Bridge {
         if sender == client.me {
             // Not delivered, but known: a reaction to it is to the account,
             // and so is what is said in a thread it wrote in.
-            if let (Some(id), Ok(msg)) = (&event.event_id, Message::read(&event.content)) {
+            if let (Some(id), Ok(msg)) = (
+                &event.event_id,
+                Message::read(&event.content, &self.cfg.mark),
+            ) {
                 let mut st = self.st();
                 st.record.remember(id, room_id, &sender, &said(&msg));
                 if let Some(root) = thread {
@@ -258,7 +310,7 @@ impl Bridge {
         if !replay && !late && self.dealt_with(room_id, event) {
             return Ok(());
         }
-        let msg = Message::read(&event.content).map_err(Error::Other)?;
+        let msg = Message::read(&event.content, &self.cfg.mark).map_err(Error::Other)?;
         if let (Some(root), Some(id)) = (thread, &event.event_id) {
             self.st().router.in_thread(root, id);
         }
@@ -412,7 +464,7 @@ impl Bridge {
             }
         }
         if wants_reply {
-            self.expect_reply(room_id, &sender, thread);
+            self.expect_reply(room_id, thread);
         }
         Ok(())
     }
@@ -460,7 +512,7 @@ impl Bridge {
             .filter_map(|e| {
                 let id = e.event_id.clone()?;
                 let by = e.sender.clone().unwrap_or_default();
-                let text = said(&Message::read(&e.content).ok()?);
+                let text = said(&Message::read(&e.content, &self.cfg.mark).ok()?);
                 self.st().record.remember(&id, room_id, &by, &text);
                 Some(thread_line(&id, &by, &text))
             })
@@ -583,7 +635,7 @@ impl Bridge {
             }
         };
         let sender = event.sender.clone().unwrap_or_default();
-        let text = match Message::read(&event.content) {
+        let text = match Message::read(&event.content, &self.cfg.mark) {
             Ok(msg) if event.is("m.room.message") => said(&msg),
             _ => String::new(),
         };
@@ -596,19 +648,19 @@ impl Bridge {
     /// A message waits on an answer: if the session posts nothing in a while,
     /// a "busy" note is posted for it.
     /// One said in a thread is answered in it.
-    fn expect_reply(self: &Arc<Self>, room_id: &str, sender: &str, thread: Option<&str>) {
+    fn expect_reply(self: &Arc<Self>, room_id: &str, thread: Option<&str>) {
         let mut st = self.st();
         if self.passive || self.cfg.ack <= 0 || !st.ack.due() {
             return;
         }
-        let (bridge, room_id, sender) = (self.clone(), room_id.to_string(), sender.to_string());
+        let (bridge, room_id) = (self.clone(), room_id.to_string());
         let thread = thread.map(String::from);
         st.ack.started(tokio::spawn(async move {
-            bridge.auto_ack(&room_id, sender, thread).await
+            bridge.auto_ack(&room_id, thread).await
         }));
     }
 
-    async fn auto_ack(&self, room_id: &str, sender: String, thread: Option<String>) {
+    async fn auto_ack(&self, room_id: &str, thread: Option<String>) {
         tokio::time::sleep(Duration::from_secs(self.cfg.ack as u64)).await;
         let text = format!(
             "[auto] {} is busy; your message is queued and it will answer when it can.",
@@ -618,8 +670,10 @@ impl Bridge {
             return;
         };
         let relates = thread.as_deref().map(|root| self.in_thread_of(root, None));
+        // Seen by the room's people, pushed to no session: not the sender's,
+        // nor anyone else's.
         match client
-            .send_text(&self.cfg, room_id, &text, &[sender], relates.as_ref())
+            .send_auto(room_id, &text, "busy", relates.as_ref())
             .await
         {
             Ok(id) => {

@@ -1,5 +1,7 @@
 //! What each joined room is called and whether it's a direct chat.
 
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -12,6 +14,8 @@ pub struct Rooms {
     label: IndexMap<String, String>,
     /// room id -> the peer's user id
     pub direct: IndexMap<String, String>,
+    /// Rooms that are encrypted, of which the bridge can read nothing.
+    pub encrypted: HashSet<String>,
 }
 
 impl Rooms {
@@ -31,6 +35,9 @@ impl Rooms {
                     if let Some(sender) = event.sender.filter(|s| s != me) {
                         self.direct.insert(room_id.to_string(), sender);
                     }
+                }
+                Some(State::Encrypted) => {
+                    self.encrypted.insert(room_id.to_string());
                 }
                 _ => {}
             }
@@ -106,6 +113,22 @@ mod tests {
         assert_eq!(rooms.name("!a"), "#Room");
         assert_eq!(rooms.by_label("#room"), Some("!a"));
         assert_eq!(rooms.name("!b"), "!b");
+    }
+
+    #[test]
+    fn encrypted() {
+        // By its state, or by a message that is encrypted.
+        for kind in ["m.room.encryption", "m.room.encrypted"] {
+            let mut rooms = Rooms::default();
+            let events = [raw(json!({"type": kind, "content": {"algorithm": "x"}}))];
+            rooms.learn("@me:server", "!a", events.iter());
+            rooms.learn(
+                "@me:server",
+                "!b",
+                [raw(json!({"type": "m.room.name"}))].iter(),
+            );
+            assert!(rooms.encrypted.contains("!a") && rooms.encrypted.len() == 1);
+        }
     }
 
     #[test]

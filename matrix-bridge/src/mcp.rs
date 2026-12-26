@@ -17,6 +17,7 @@ use crate::bridge::{Bridge, emit_line, guarded};
 use crate::config::Config;
 use crate::error::log_err;
 use crate::events::truthy;
+use crate::stop::{self, Stops};
 
 fn tools(cfg: &Config) -> Value {
     let described = |tool: &str, default: &str| {
@@ -43,7 +44,9 @@ fn tools(cfg: &Config) -> Value {
              "thread": param("reply", "thread", "string",
                              Some("Post in this thread: its thread_root, or a message's id to start one on it")),
              "reply_to": param("reply", "reply_to", "string",
-                               Some("Answer this message (its message_id, or the $… a line shows)"))},
+                               Some("Answer this message (its message_id, or the $… a line shows)")),
+             "also_channel": param("reply", "also_channel", "boolean",
+                                   Some("With thread: also post a line in the room itself, pointing to it"))},
              "required": ["chat_id", "text"]}},
         {"name": "post_image",
          "description": described("post_image", "Post an image (PNG, JPEG, GIF, WebP, SVG) or other file \
@@ -51,7 +54,12 @@ fn tools(cfg: &Config) -> Value {
          "inputSchema": {"type": "object", "properties": {
              "chat_id": param("post_image", "chat_id", "string", None),
              "path": param("post_image", "path", "string", Some("Absolute path to the file")),
-             "caption": param("post_image", "caption", "string", None)}, "required": ["chat_id", "path"]}},
+             "caption": param("post_image", "caption", "string", None),
+             "thread": param("post_image", "thread", "string",
+                             Some("Post in this thread: its thread_root, or a message's id to start one on it")),
+             "reply_to": param("post_image", "reply_to", "string",
+                               Some("Answer this message (its message_id, or the $… a line shows)"))},
+             "required": ["chat_id", "path"]}},
         {"name": "react",
          "description": described("react", "React to a message with an emoji. The message is the \
                                             message_id of its event, or the $… a digest or \
@@ -147,6 +155,7 @@ async fn say_socket(bridge: Arc<Bridge>) {
 
 async fn said(bridge: Arc<Bridge>, mut stream: UnixStream) {
     // Under a guard: a fault here is said to who asked, as any other error.
+    let mut answering = None;
     let outcome = guarded(async {
         let mut data = Vec::new();
         let mut asked = (&mut stream).take(1 << 22);
@@ -157,6 +166,7 @@ async fn said(bridge: Arc<Bridge>, mut stream: UnixStream) {
             .map_err(|e| e.to_string())?;
         let req: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
         let text = req.get("text").cloned().unwrap_or(json!(""));
+        answering = Some(stop::answering().await);
         let file = req.get("file").filter(|f| truthy(f));
         let (tool, args) = match file {
             Some(file) => (
@@ -179,6 +189,8 @@ async fn said(bridge: Arc<Bridge>, mut stream: UnixStream) {
     };
     let _ = stream.write_all(line.as_bytes()).await;
     let _ = stream.shutdown().await;
+    // Until it is told: a stop waits for that too.
+    drop(answering);
 }
 
 /// The answer to a request that could not be carried out for a fault here.
@@ -194,6 +206,14 @@ fn vital(what: &'static str, part: impl Future<Output = ()> + Send + 'static) {
         log_err(format!("{what} ended badly: {e}: stopping"));
         std::process::exit(1);
     });
+}
+
+/// The signals that stop the bridge, handled from now on. A bridge that can't
+/// handle them says so and runs: it is ended by them as any process is.
+fn stops() -> Option<Stops> {
+    Stops::handled()
+        .inspect_err(|e| log_err(format!("SIGTERM and SIGINT can't be handled: {e}")))
+        .ok()
 }
 
 /// Runs `part` as a task, and `then` if it ends in a panic.
@@ -457,6 +477,9 @@ pub async fn serve(cfg: Arc<Config>) {
         }
     }
     let bridge = Bridge::new(cfg.clone(), passive);
+    if let Some(stops) = stops() {
+        vital("the end of the bridge", stops.stop(bridge.clone()));
+    }
     if cfg.nick.is_empty() {
         log_err("no MATRIX_BRIDGE_NICK: not joining Matrix");
     } else {
@@ -507,6 +530,7 @@ pub async fn serve(cfg: Arc<Config>) {
         let bridge = bridge.clone();
         let id = id_as_written(&line);
         running.spawn(async move {
+            let _answering = stop::answering().await;
             if let Some(reply) = answer_always(bridge, msg).await
                 && emit_line(&answer_line(&reply, id.as_deref())).is_err()
             {
