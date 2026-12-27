@@ -4,6 +4,7 @@ This repository hosts MCP servers used by [`phlax/botspace`](https://github.com/
 
 - `botwork-mcp-echo/`: Rust `rmcp` Streamable HTTP echo server (`mcp-echo`).
 - `github/`: GitHub's API as an MCP server (`mcp-github`).
+- `lint/`: is this commit clean? Asked by its hash (`mcp-lint`).
 - `matrix-bridge/`: a bridge between a Matrix homeserver and an MCP client's
   session, as an MCP channel server on stdio or over HTTP (`mcp-matrix-bridge`,
   whose binary is `matrix-bridge`).

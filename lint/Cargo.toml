@@ -1,0 +1,39 @@
+[package]
+name = "botwork-mcp-lint"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "botwork-mcp-lint"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+botwork-version = { git = "https://github.com/botworkz/botwork", tag = "v0.4.17" }
+globset = { version = "0.4", default-features = false }
+landlock = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "rustls-tls-native-roots"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "transport-streamable-http-server", "macros", "schemars"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
+schemars = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# As small as it gets while a panic in one call loses that call alone: with
+# `panic = "abort"` it would end the whole server.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -30,6 +30,21 @@ updates:
   - dependencies
   - rust
 
+# Rust — the lint crate
+- package-ecosystem: cargo
+  directory: "/lint"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 10
+  groups:
+    cargo-minor-patch:
+      update-types:
+      - minor
+      - patch
+  labels:
+  - dependencies
+  - rust
+
 # Rust — the matrix-bridge crate
 - package-ecosystem: cargo
   directory: "/matrix-bridge"
@@ -57,6 +72,15 @@ updates:
 
 - package-ecosystem: docker
   directory: "/github"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 10
+  labels:
+  - dependencies
+  - docker
+
+- package-ecosystem: docker
+  directory: "/lint"
   schedule:
     interval: weekly
   open-pull-requests-limit: 10
