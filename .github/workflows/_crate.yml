@@ -238,9 +238,9 @@ jobs:
           "$base")"
         echo "initialize raw response:"
         echo "$body"
-        # github has no sessions: each request stands alone.
+        # github and lint have no sessions: each request stands alone.
         sid="$(sed -n 's/^mcp-session-id: *//Ip' "$hdrs" | tr -d '\r')"
-        if [ -z "$sid" ] && [ "$CRATE" != github ]; then
+        if [ -z "$sid" ] && [ "$CRATE" != github ] && [ "$CRATE" != lint ]; then
           echo "::error::initialize returned no mcp-session-id"
           docker logs "$cid" || true
           exit 1

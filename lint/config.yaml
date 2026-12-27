@@ -1,0 +1,4 @@
+# The image's own config, with nothing in it. Mount yours over it: README.md has what goes in.
+tools: []
+profiles: []
+repos: []
