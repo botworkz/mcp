@@ -159,6 +159,12 @@ pub struct Role {
     /// humans', and without a limit. Without it every other account's are,
     /// a few at a time.
     pub bots: Option<Vec<String>>,
+    /// Notifier accounts (a forge's "patch opened" bot, say): their messages
+    /// are pushed only when they name the account with an `@`, and go to the
+    /// digest otherwise, whatever a conversation, a thread or an allowance
+    /// would make of them. So the account is woken by a notice meant for it,
+    /// not by the stream. An account listed here and in `bots` is a notifier.
+    pub announce: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -195,6 +201,9 @@ pub struct Config {
     pub warnings: Vec<String>,
     /// Set when the role names the only bots it hears.
     pub bots: Option<Vec<String>>,
+    /// Notifier accounts: pushed only when they `@`-name the account, else
+    /// kept for the digest. See [`Role::announce`].
+    pub announce: Option<Vec<String>>,
     pub mcp_name: String,
     /// The client's channel capability: what is pushed goes to
     /// `notifications/<channel>`. Empty when the config has none.
@@ -381,6 +390,28 @@ impl Config {
             }
             (None, _, None) => None,
         };
+        // Notifier accounts, like the bots: from the environment if it names
+        // them, else from the role. Without a role the environment is ignored
+        // (the bots match has already warned about a missing role).
+        let listed_announce = env("MATRIX_BRIDGE_ANNOUNCE").map(|names| {
+            names
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        });
+        let announce = match (&named, &role, listed_announce) {
+            (Some(_), _, Some(listed)) => Some(listed),
+            (Some(_), Some(role), None) => role.announce.clone(),
+            (Some(_), None, None) => None,
+            (None, _, Some(_)) => {
+                warnings.push(
+                    "MATRIX_BRIDGE_ANNOUNCE is set without MATRIX_BRIDGE_ROLE: it is not used"
+                        .into(),
+                );
+                None
+            }
+            (None, _, None) => None,
+        };
         let b = file.bridge;
         let engaged = seconds("MATRIX_BRIDGE_ENGAGED", b.engaged)?;
         let ack = seconds("MATRIX_BRIDGE_ACK", b.ack)?;
@@ -429,6 +460,7 @@ impl Config {
             humans,
             warnings,
             bots,
+            announce,
             mcp_name: b.server_name,
             channel: b.channel,
             mark: var("MATRIX_BRIDGE_MARK").unwrap_or(b.mark),
@@ -489,6 +521,15 @@ impl Config {
 
     pub fn is_human(&self, user_id: &str) -> bool {
         self.humans.iter().any(|h| h == user_id)
+    }
+
+    /// Whether an account is a notifier (see [`Role::announce`]): heard only
+    /// when it `@`-names the account. Named without `@` or the server, as the
+    /// bots are.
+    pub fn is_announce(&self, user_id: &str) -> bool {
+        self.announce
+            .as_ref()
+            .is_some_and(|a| a.iter().any(|n| n == bare(user_id)))
     }
 
     /// The humans' names, without `@` or the server.
@@ -566,6 +607,7 @@ mod tests {
         [roles.keeper]
         instructions = "keeper {nick}"
         bots = ["crier"]
+        announce = ["notifier"]
         [roles.plain]
         instructions = "plain {nick}"
         [tools.reply]
@@ -708,6 +750,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.url.as_str(), c.account), ("http://file.example:1", None));
+    }
+
+    #[test]
+    fn announce_accounts() {
+        // From the role.
+        let keeper = load(FILE, &[("MATRIX_BRIDGE_ROLE", "keeper")]).unwrap();
+        assert_eq!(
+            keeper.announce.as_deref(),
+            Some(&["notifier".to_string()][..])
+        );
+        assert!(keeper.is_announce("@notifier:s") && !keeper.is_announce("@crier:s"));
+        // The environment replaces the role's list.
+        let keeper = load(
+            FILE,
+            &[
+                ("MATRIX_BRIDGE_ROLE", "keeper"),
+                ("MATRIX_BRIDGE_ANNOUNCE", "a b"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            keeper.announce.as_deref(),
+            Some(&["a".to_string(), "b".to_string()][..])
+        );
+        // Without a role the environment is ignored, and it is said so.
+        let no_role = load(FILE, &[("MATRIX_BRIDGE_ANNOUNCE", "a")]).unwrap();
+        assert!(
+            no_role.announce.is_none()
+                && no_role
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("MATRIX_BRIDGE_ANNOUNCE"))
+        );
+        // A role that names none has none.
+        let plain = load(FILE, &[("MATRIX_BRIDGE_ROLE", "plain")]).unwrap();
+        assert!(plain.announce.is_none());
     }
 
     #[test]

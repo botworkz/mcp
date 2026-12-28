@@ -175,6 +175,9 @@ A session can have a role, named by `$MATRIX_BRIDGE_ROLE`: other instructions
 and a list of the bots it hears, from a `[roles.NAME]` table. The list can
 also come from `$MATRIX_BRIDGE_BOTS` alone, without a table; a role that has
 neither is said to be unknown on stderr, and the session runs without one.
+A role's `announce` (or `$MATRIX_BRIDGE_ANNOUNCE`) names notifier accounts:
+their messages are pushed only when they @-name the account, and go to the
+digest otherwise.
 
 What the bridge takes in has limits: an image or file larger than
 `bridge.max_media` (20 MiB) is not fetched, and a text pushed into the session

@@ -81,6 +81,7 @@ impl Walk {
             "MATRIX_BRIDGE_HUMANS",
             "MATRIX_BRIDGE_ACCOUNT",
             "MATRIX_BRIDGE_BOTS",
+            "MATRIX_BRIDGE_ANNOUNCE",
             "MATRIX_BRIDGE_ENGAGED",
             "MATRIX_BRIDGE_LATE",
         ];
