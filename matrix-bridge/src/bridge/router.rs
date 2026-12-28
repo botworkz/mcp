@@ -200,6 +200,22 @@ impl Router {
         if !human && msg.pointer.as_deref().is_some_and(|root| self.joined(root)) {
             return Route::Digest;
         }
+        // A notifier account (a forge's bot): heard only when it names the
+        // account with an `@`. Everything else it says goes to the digest,
+        // whatever a conversation, a thread it is in, or an allowance would
+        // otherwise make of it; and it starts no conversation and joins no
+        // thread. A broadcast (@room) is not a notice to the account.
+        if !human && self.cfg.is_announce(sender) {
+            let mentions = msg.mentions();
+            return if self.named_me(me, msg, &mentions) {
+                Route::Push {
+                    kind: "mention",
+                    wants_reply: false,
+                }
+            } else {
+                Route::Digest
+            };
+        }
         if let Some(root) = related.thread {
             let mentions = msg.mentions();
             let named = self.named_me(me, msg, &mentions);
@@ -283,6 +299,11 @@ impl Router {
         if !(direct || mine || self.engaged(room_id)) {
             return Route::Digest;
         }
+        // A notifier account's reaction names nobody, so it is never a notice
+        // to the account: for the digest.
+        if !self.cfg.is_human(sender) && self.cfg.is_announce(sender) {
+            return Route::Digest;
+        }
         if !self.cfg.is_human(sender) && !self.bot_heard(sender, true) {
             return Route::Digest;
         }
@@ -328,6 +349,7 @@ pub(super) mod tests {
             people.humans = ["ann"]
             bridge.bot_mentions = 2
             roles.keeper.bots = ["bot"]
+            roles.keeper.announce = ["crier"]
         "#;
         let env = |name: &str| match name {
             "MATRIX_BRIDGE_NICK" => Some("me".to_string()),
@@ -716,6 +738,56 @@ pub(super) mod tests {
                 Route::Digest
             );
         }
+    }
+
+    #[test]
+    fn a_notifier_is_heard_only_when_it_names_you() {
+        let mut b = router(&[("MATRIX_BRIDGE_ROLE", "keeper")]);
+        // Named with an @: a mention, and it waits on no reply.
+        assert_eq!(
+            b.route(ME, "!a", "@crier:s", false, &said("@me patch opened")),
+            push("mention", false)
+        );
+        // In a conversation in the room, not naming: still the digest, where a
+        // bot would be pushed as a line of the conversation.
+        b.engage("!a");
+        assert_eq!(
+            b.route(ME, "!a", "@crier:s", false, &said("issue opened by ann")),
+            Route::Digest
+        );
+        // A naming notice does not itself start a conversation.
+        let mut b = router(&[("MATRIX_BRIDGE_ROLE", "keeper")]);
+        b.route(ME, "!a", "@crier:s", false, &said("@me look"));
+        assert!(!b.engaged("!a"));
+        // In a thread the account is in, not naming: the digest, not "thread".
+        b.join_thread("$t");
+        assert_eq!(
+            b.route_related(
+                ME,
+                "!b",
+                "@crier:s",
+                false,
+                &said("updated"),
+                related(Some("$t"), false, false)
+            ),
+            Route::Digest
+        );
+        // A broadcast is not a notice to the account.
+        assert_eq!(
+            b.route(ME, "!a", "@crier:s", false, &said("@room all")),
+            Route::Digest
+        );
+        // Its reaction is for the digest, even where a conversation is going on.
+        b.engage("!a");
+        assert_eq!(
+            b.route_reaction("!a", "@crier:s", false, true),
+            Route::Digest
+        );
+        // A normal bot of the role is unaffected.
+        assert_eq!(
+            b.route(ME, "!a", "@bot:s", false, &said("@me hi")),
+            push("mention", false)
+        );
     }
 
     fn related(thread: Option<&str>, root_mine: bool, reply_mine: bool) -> Related<'_> {
