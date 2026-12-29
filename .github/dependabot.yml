@@ -15,6 +15,21 @@ updates:
   - dependencies
   - rust
 
+# Rust — the botq crate
+- package-ecosystem: cargo
+  directory: "/botq"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 10
+  groups:
+    cargo-minor-patch:
+      update-types:
+      - minor
+      - patch
+  labels:
+  - dependencies
+  - rust
+
 # Rust — the github crate
 - package-ecosystem: cargo
   directory: "/github"
