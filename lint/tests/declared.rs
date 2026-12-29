@@ -63,10 +63,7 @@ fn a_config_that_cant_be_meant_is_refused() {
         (tool("program: /t, answers: pattern"), "pattern"),
         (tool("program: /t, answers: pattern, pattern: x"), "message"),
         (tool("program: /t, pattern: \"(?<message>x)\""), "pattern"),
-        (
-            tool("program: /t, scope: tree"),
-            "expected one of file, set",
-        ),
+        (tool("program: /t, scope: tree"), "expected `file` or `set`"),
         (tool("program: /t, config: [d/.t]"), "no path"),
         (tool("url: \"https://x.example/t\""), "sha256"),
         (tool(&format!("{url}, program: /bin/t")), "not both"),
