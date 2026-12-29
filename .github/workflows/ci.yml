@@ -6,7 +6,7 @@
 # - publish builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION},
 #   mcp-github:${VERSION}, mcp-lint:${VERSION} and mcp-matrix-bridge:${VERSION}, and creates
 #   a GitHub Release for v${VERSION} with botwork-mcp-echo, botwork-mcp-github,
-#   botwork-mcp-lint and matrix-bridge attached.
+#   botwork-mcp-lint, matrix-bridge and botwork-mcp-botq (which has no image) attached.
 # - On release: [published], the bump job advances VERSION to the next minor -dev
 #   and pushes back to main.
 # - If a clean VERSION sits on main for more than one push (e.g. a chore
@@ -27,6 +27,7 @@ on:
     - '**/Cargo.toml'
     - '**/Cargo.lock'
     - echo/**
+    - botq/**
     - github/**
     - lint/**
     - matrix-bridge/**
@@ -40,6 +41,7 @@ on:
     - '**/Cargo.toml'
     - '**/Cargo.lock'
     - echo/**
+    - botq/**
     - github/**
     - lint/**
     - matrix-bridge/**
@@ -68,6 +70,9 @@ jobs:
           image: true
           publish: true
           tool: echo
+        - crate: botq
+          image: false
+          publish: true
         - crate: github
           image: true
           publish: true
