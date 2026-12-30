@@ -2,16 +2,20 @@
 #
 # Release flow:
 # - Keep VERSION at a pre-release value during development (e.g. 0.1.4-dev).
-# - To cut a release, update VERSION to MAJOR.MINOR.PATCH (no suffix) and merge to main.
-# - publish builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION},
+# - To cut a release, run the Release workflow (release.yml): it opens the
+#   `repo: Release vX.Y.Z` PR that sets VERSION to MAJOR.MINOR.PATCH (no suffix).
+#   A maintainer lands it; that lands a clean VERSION on main.
+# - publish (on the push to main) builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION},
 #   mcp-botq:${VERSION}, mcp-github:${VERSION}, mcp-lint:${VERSION} and
 #   mcp-matrix-bridge:${VERSION}, and creates a GitHub Release for v${VERSION} with
 #   botwork-mcp-echo, botwork-mcp-botq, botwork-mcp-github, botwork-mcp-lint and
 #   matrix-bridge attached.
-# - On release: [published], the bump job advances VERSION to the next minor -dev
-#   and pushes back to main.
+# - When publish releases, the bump job (same run) opens the next `-dev` PR
+#   rather than pushing to main: a release created with GITHUB_TOKEN fires no
+#   `release` event, so the old `on: release` bump never ran, and a push to a
+#   protected main is refused anyway. A maintainer lands the -dev PR.
 # - If a clean VERSION sits on main for more than one push (e.g. a chore
-#   commit lands before the next -dev bump), the publish job's Read VERSION
+#   commit lands before the next -dev PR lands), the publish job's Read VERSION
 #   step probes the GitHub Releases API for v${VERSION} and warns and bails
 #   on collision rather than silently overwriting the GHCR tag or re-
 #   uploading release assets.
@@ -47,8 +51,6 @@ on:
     - lint/**
     - matrix-bridge/**
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -103,6 +105,9 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: rust
     runs-on: ubuntu-latest
+    outputs:
+      is_release: ${{ steps.version.outputs.is_release }}
+      version: ${{ steps.version.outputs.version }}
     permissions:
       contents: write
       packages: write
@@ -206,36 +211,91 @@ jobs:
         files: ${{ steps.release_files.outputs.files }}
 
   bump:
-    if: github.event_name == 'release'
+    # After a release, open the next -dev PR in this same push-triggered run.
+    # It is not `on: release`: a release created with GITHUB_TOKEN fires no
+    # release event, so that job never ran.
+    needs: publish
+    if: needs.publish.outputs.is_release == 'true'
     runs-on: ubuntu-latest
+    # The App's secrets live here; the environment is restricted to main, so a
+    # workflow on any other pushed branch can't read them.
+    environment: release
     permissions:
-      contents: write
+      contents: read
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Is the release App configured?
+      id: app
+      env:
+        CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+        KEY: ${{ secrets.RELEASE_APP_KEY }}
+      run: |
+        set -euo pipefail
+        if [ -n "${CLIENT_ID}" ] && [ -n "${KEY}" ]; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          echo "::warning::RELEASE_APP_CLIENT_ID or RELEASE_APP_KEY is not set — opening no -dev PR."
+        fi
+
+    - name: Mint an App installation token
+      id: token
+      if: steps.app.outputs.ready == 'true'
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
       with:
-        ref: main
-        token: ${{ secrets.GITHUB_TOKEN }}
+        client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+        private-key: ${{ secrets.RELEASE_APP_KEY }}
+        permission-contents: write
+        permission-pull-requests: write
 
-    - name: Compute next minor dev version
+    - name: Name the App's bot
+      # The PR's commit is the App's own. The action's defaults are whoever
+      # started the run as author, and github-actions[bot] as committer.
+      id: bot
+      if: steps.app.outputs.ready == 'true'
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        SLUG: ${{ steps.token.outputs.app-slug }}
+      run: |
+        set -euo pipefail
+        id="$(gh api "/users/${SLUG}[bot]" --jq .id)"
+        echo "ident=${SLUG}[bot] <${id}+${SLUG}[bot]@users.noreply.github.com>" >> "$GITHUB_OUTPUT"
+
+    - name: Compute next dev version
       id: bump
+      env:
+        PUBLISHED: ${{ needs.publish.outputs.version }}
       run: |
         set -euo pipefail
-        tag="${{ github.event.release.tag_name }}"
-        version="${tag#v}"
-        version="${version%%-*}"
-        IFS='.' read -r major minor patch <<< "${version}"
-        next_minor=$(( minor + 1 ))
-        next_version="${major}.${next_minor}.0-dev"
+        IFS='.' read -r major minor patch <<< "${PUBLISHED}"
+        next_version="${major}.${minor}.$(( patch + 1 ))-dev"
         echo "next_version=${next_version}" >> "$GITHUB_OUTPUT"
-        echo "Released: ${version} → next dev: ${next_version}"
+        echo "Released: ${PUBLISHED} -> next dev: ${next_version}"
 
-    - name: Bump VERSION and commit
-      run: |
-        set -euo pipefail
-        echo "${{ steps.bump.outputs.next_version }}" > VERSION
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add VERSION
-        git commit -m "chore: bump VERSION to ${{ steps.bump.outputs.next_version }} [skip ci]"
-        git push origin main
+    - name: Write VERSION
+      if: steps.app.outputs.ready == 'true'
+      env:
+        NEXT: ${{ steps.bump.outputs.next_version }}
+      run: echo "${NEXT}" > VERSION
+
+    - name: Open the next -dev PR
+      # The token is the App's, minted above: a GitHub App's installation token
+      # opens a PR that triggers CI (GITHUB_TOKEN does not); it is not a person's.
+      if: steps.app.outputs.ready == 'true'
+      uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1  # v8.1.1
+      with:
+        token: ${{ steps.token.outputs.token }}
+        author: ${{ steps.bot.outputs.ident }}
+        committer: ${{ steps.bot.outputs.ident }}
+        branch: release/dev/${{ steps.bump.outputs.next_version }}
+        delete-branch: true
+        signoff: true
+        commit-message: "repo: Bump VERSION to ${{ steps.bump.outputs.next_version }}"
+        title: "repo: Bump VERSION to ${{ steps.bump.outputs.next_version }}"
+        body: |
+          Opens development on `${{ steps.bump.outputs.next_version }}` after the
+          release of v${{ needs.publish.outputs.version }}.
+
+          Opened by the release run's bump job.
