@@ -1,0 +1,119 @@
+# Opens the version PR that cuts a release.
+#
+# Run it by hand (Actions -> Release -> Run workflow). It writes the release
+# version to VERSION (dropping the -dev suffix, or the version you give) and
+# opens "repo: Release vX.Y.Z" for a maintainer to land. Landing it runs
+# ci.yml's publish job, which builds the images, tags vX.Y.Z and publishes the
+# release; that run's bump job then opens the next -dev PR (see ci.yml).
+#
+# The PR is opened with a GitHub App installation token minted in the run, not
+# GITHUB_TOKEN (whose PRs trigger no CI) and not a person's token. The App's
+# client id and private key are the secrets RELEASE_APP_CLIENT_ID and
+# RELEASE_APP_KEY, in the `release` environment that only main may use; without
+# them the open-PR step is skipped and the run stays green.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version X.Y.Z (default: VERSION with its -dev dropped)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Is the release App configured?
+      id: app
+      env:
+        CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+        KEY: ${{ secrets.RELEASE_APP_KEY }}
+      run: |
+        set -euo pipefail
+        if [ -n "${CLIENT_ID}" ] && [ -n "${KEY}" ]; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          echo "::warning::RELEASE_APP_CLIENT_ID or RELEASE_APP_KEY is not set — opening no PR."
+        fi
+
+    - name: Mint an App installation token
+      id: token
+      if: steps.app.outputs.ready == 'true'
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
+      with:
+        client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+        private-key: ${{ secrets.RELEASE_APP_KEY }}
+        permission-contents: write
+        permission-pull-requests: write
+
+    - name: Name the App's bot
+      # The PR's commit is the App's own. The action's defaults are whoever
+      # started the run as author, and github-actions[bot] as committer.
+      id: bot
+      if: steps.app.outputs.ready == 'true'
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        SLUG: ${{ steps.token.outputs.app-slug }}
+      run: |
+        set -euo pipefail
+        id="$(gh api "/users/${SLUG}[bot]" --jq .id)"
+        echo "ident=${SLUG}[bot] <${id}+${SLUG}[bot]@users.noreply.github.com>" >> "$GITHUB_OUTPUT"
+
+    - name: Compute the release version
+      id: version
+      env:
+        GIVEN: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        current="$(tr -d '[:space:]' < VERSION)"
+        if [ -n "${GIVEN}" ]; then
+          version="${GIVEN}"
+        elif [[ "${current}" == *-* ]]; then
+          version="${current%%-*}"
+        else
+          echo "VERSION=${current} has no -dev suffix and no version was given:" >&2
+          echo "nothing to prepare (is a release already in flight?)." >&2
+          exit 1
+        fi
+        if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "not a clean MAJOR.MINOR.PATCH version: ${version}" >&2
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Preparing release v${version} (from VERSION=${current})."
+
+    - name: Write VERSION
+      if: steps.app.outputs.ready == 'true'
+      env:
+        VERSION_OUT: ${{ steps.version.outputs.version }}
+      run: echo "${VERSION_OUT}" > VERSION
+
+    - name: Open the version PR
+      if: steps.app.outputs.ready == 'true'
+      uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1  # v8.1.1
+      with:
+        token: ${{ steps.token.outputs.token }}
+        author: ${{ steps.bot.outputs.ident }}
+        committer: ${{ steps.bot.outputs.ident }}
+        branch: release/prepare/v${{ steps.version.outputs.version }}
+        delete-branch: true
+        signoff: true
+        commit-message: "repo: Release v${{ steps.version.outputs.version }}"
+        title: "repo: Release v${{ steps.version.outputs.version }}"
+        body: |
+          Sets `VERSION` to `${{ steps.version.outputs.version }}`. Landing this
+          builds and pushes the container images for the tag and creates the
+          GitHub Release with its binaries.
+
+          Opened by the Release workflow.
