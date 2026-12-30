@@ -27,7 +27,7 @@ mod tools;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::config::{APP, Config, short};
 use crate::error::{Error, log_err};
@@ -63,6 +63,8 @@ struct State_ {
     handled: Handled,
     /// What a bridge before this one had dealt with has been read.
     handled_loaded: bool,
+    /// The digest's backlog a bridge before this one had gathered has been read.
+    backlog_loaded: bool,
     recheck: Recheck,
 }
 
@@ -75,6 +77,9 @@ pub struct Bridge {
     pub passive: bool,
     /// Held from a sync's first message until the place after it is saved.
     pub busy: tokio::sync::Mutex<()>,
+    /// Set when a sync has pushed something the session is woken for, so that
+    /// the digest may ride that wake instead of making one of its own.
+    woke: std::sync::atomic::AtomicBool,
     ready: tokio::sync::watch::Sender<bool>,
     /// The messages that are to be said to have been read: (room, event).
     receipts: (
@@ -94,6 +99,7 @@ impl Bridge {
         Arc::new(Bridge {
             passive,
             busy: tokio::sync::Mutex::new(()),
+            woke: std::sync::atomic::AtomicBool::new(false),
             ready: tokio::sync::watch::channel(false).0,
             receipts: (receipts, Mutex::new(Some(due))),
             place: Place::new(&cfg),
@@ -108,6 +114,7 @@ impl Bridge {
                 ack: Ack::default(),
                 handled: Handled::default(),
                 handled_loaded: false,
+                backlog_loaded: false,
                 recheck,
             }),
             cfg,
@@ -280,6 +287,15 @@ impl Bridge {
             log_err(format!("can't save where the bridge is: {e}"));
         }
         self.save_handled(me, since, true);
+        // The backlog goes with the place: a sync that pushes nothing still
+        // moves the place on, and what has gathered for the digest would be
+        // lost on the next restart without this.
+        if let Err(e) = self
+            .place
+            .save_backlog(self.st().record.backlog(), me, since)
+        {
+            log_err(format!("can't save the digest's backlog: {e}"));
+        }
     }
 
     /// Keeps what was dealt with up to the place: `always`, or if it changed.
@@ -383,6 +399,16 @@ impl Bridge {
             self.save_since(&client.me, &at);
         }
         *since = Some(at.clone());
+        // The digest's backlog a bridge before this one had gathered but not
+        // yet delivered: it rides this session's first wake, rather than being
+        // lost when that bridge stopped at this place with nothing to push.
+        if !self.passive
+            && following.resumed()
+            && !std::mem::replace(&mut self.st().backlog_loaded, true)
+            && let Some(backlog) = self.place.backlog(&client.me, &at)
+        {
+            self.restore_backlog(&client, &backlog).await;
+        }
         // What the bridge before this one had dealt with, if it stopped at this
         // place: a message that a sync passed over just before is then found.
         if !self.passive
@@ -456,6 +482,18 @@ impl Bridge {
             // the sync has, and comes first.
             self.recover(&client, &r).await?;
             self.handle(&client, &r, false, false, limit).await?;
+            // A digest wakes nobody: if this sync has woken the session for
+            // something of its own, the lines that gathered for the digest go
+            // out on the back of that wake; otherwise they wait for the next
+            // one. taken() below then holds the place until the digest, too,
+            // has been taken, so a session that ends meanwhile doesn't lose it.
+            if self.woke.swap(false, std::sync::atomic::Ordering::Relaxed)
+                && self.cfg.digest > 0
+                && let Some(digest) = self.st().record.digest()
+                && push(&self.cfg, &digest, digest_meta(None)).is_err()
+            {
+                std::process::exit(0);
+            }
             // Over HTTP there may be no session to take it. Until one has it
             // the place stays where it is, so that a bridge that starts
             // meanwhile is given it again, and nothing more is pulled: the
@@ -463,24 +501,6 @@ impl Bridge {
             crate::http::taken().await;
             self.after_sync(&client, &r, &mut at).await;
             *since = Some(at.clone());
-        }
-    }
-
-    /// Every so often, pushes what was said to nobody in particular.
-    pub async fn digest_loop(self: Arc<Self>) {
-        if self.cfg.digest <= 0 {
-            return;
-        }
-        loop {
-            tokio::time::sleep(Duration::from_secs(self.cfg.digest as u64)).await;
-            // A digest is made for someone: it is gone from the record then.
-            crate::http::listened_to().await;
-            let Some(digest) = self.st().record.digest() else {
-                continue;
-            };
-            if push(&self.cfg, &digest, digest_meta(None)).is_err() {
-                std::process::exit(0);
-            }
         }
     }
 }

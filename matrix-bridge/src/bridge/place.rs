@@ -18,6 +18,7 @@ use crate::matrix;
 pub struct Place {
     since: PathBuf,
     handled: PathBuf,
+    digest: PathBuf,
 }
 
 impl Place {
@@ -25,6 +26,7 @@ impl Place {
         Place {
             since: cfg.state.join(format!("{}.json", cfg.nick)),
             handled: cfg.state.join(format!("{}.handled.json", cfg.nick)),
+            digest: cfg.state.join(format!("{}.digest.json", cfg.nick)),
         }
     }
 
@@ -51,6 +53,23 @@ impl Place {
 
     pub fn save_handled(&self, handled: &Handled, me: &str, since: &str) -> std::io::Result<()> {
         matrix::write_private(&self.handled, &handled.save(me, since).to_string())
+    }
+
+    /// The digest's backlog the account `me` had gathered at the place `since`.
+    /// Of another place or account it is of no use: what waited there is not
+    /// what waits here.
+    pub fn backlog(&self, me: &str, since: &str) -> Option<Value> {
+        let text = std::fs::read_to_string(&self.digest).ok()?;
+        let state: Value = serde_json::from_str(&text).ok()?;
+        if state.get("user_id")?.as_str()? != me || state.get("since")?.as_str()? != since {
+            return None;
+        }
+        state.get("backlog").cloned()
+    }
+
+    pub fn save_backlog(&self, backlog: Value, me: &str, since: &str) -> std::io::Result<()> {
+        let text = json!({"user_id": me, "since": since, "backlog": backlog}).to_string();
+        matrix::write_private(&self.digest, &text)
     }
 }
 
@@ -89,6 +108,7 @@ mod tests {
             let place = Place {
                 since: dir.join("me.json"),
                 handled: dir.join("me.handled.json"),
+                digest: dir.join("me.digest.json"),
             };
             Scratch(dir, place)
         }

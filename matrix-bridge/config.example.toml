@@ -13,7 +13,8 @@
 #   MATRIX_BRIDGE_ROLE                        a role: one of [roles], or any name if MATRIX_BRIDGE_BOTS is set too
 #   MATRIX_BRIDGE_BOTS                        names: the bots the role hears (replaces the role's `bots`)
 #   MATRIX_BRIDGE_ANNOUNCE                     names: notifier bots, pushed only when they @-name you (replaces the role's `announce`)
-#   MATRIX_BRIDGE_DIGEST, _ENGAGED, _ACK, _LATE, _RECHECK, _AWAY   seconds: see [bridge]
+#   MATRIX_BRIDGE_ENGAGED, _ACK, _LATE, _RECHECK, _AWAY           seconds: see [bridge]
+#   MATRIX_BRIDGE_DIGEST                      0 for no digest, any other number for one: see [bridge]
 #   MATRIX_BRIDGE_LISTEN                      where `http` listens
 #   MATRIX_BRIDGE_LISTENER                    which session `http` pushes to
 #   MCP_ALLOWED_HOSTS                         names, with commas between: replaces bridge.allowed_hosts
@@ -64,7 +65,7 @@ listener = ""       # only a session whose URL says it, as in /mcp?listener=main
 away = 60           # seconds without a session until that is said to away_to; 0 for never
 away_to = ""        # a room or a person; with none it is only logged
 default_room = "#lobby"         # where a reply with no chat_id goes
-digest = 900        # seconds between digests of what wasn't pushed; 0 for none
+digest = 900        # gather what wasn't pushed into a digest, carried out on the next wake; 0 for none, any other number for one
 engaged = 600       # seconds a conversation lasts after a mention or a reply
 ack = 60            # seconds until the automatic "busy" note; 0 for none
 late = 120          # from this age a message is delivered with when it was sent
@@ -137,8 +138,9 @@ Events arrive as <channel source="matrix" kind="..." chat_id="..." ...>:
 - kind="reply": someone answered one of your messages (in_reply_to).
 - kind="invite": {user} or admin brought you into a room. Use it for what it
   was made for; keep its contents out of other rooms.
-- kind="digest": chatter that didn't mention you, batched. Skim it. Act or
-  reply only if it concerns your work.
+- kind="digest": chatter that didn't mention you, batched and brought in on
+  the back of the next thing that is meant for you, so it never wakes you by
+  itself. Skim it. Act or reply only if it concerns your work.
 Each message or reaction has its id in message_id; a digest or room_history
 line shows it short, before the sender ($Kx3fQ9aB); one in a thread shows
 the thread's (↳$Kx3fQ9aB) after it. To react to a message, use `react` with

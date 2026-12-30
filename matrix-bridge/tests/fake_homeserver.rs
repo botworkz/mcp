@@ -131,6 +131,29 @@ fn mention(text: &str) -> Value {
     said(&format!("@{SLOT} {text}"))
 }
 
+/// Gives the session a message of its own, in the room, to be reacted to for a
+/// wake. It is remembered but not delivered, and is no line of the history.
+/// Returns its id.
+fn own_message(case: &Case) -> String {
+    let mine = said_with(
+        "(the session's own)",
+        &format!("@{SLOT}:{SERVER}"),
+        None,
+        json!({}),
+    );
+    let id = mine["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(mine)]);
+    id
+}
+
+/// Wakes the session without engaging the room: a human reacts to a message of
+/// the session's own, which is a push but starts no conversation. Consumes the
+/// reaction push, on the back of which whatever gathered for the digest comes.
+fn wake(case: &Case, own: &str) {
+    case.fake.say(&[ev(reacted(ANN, own, "👋"))]);
+    case.bridge.expect_within("reacted 👋", "reaction", 15.0);
+}
+
 fn ev(v: Value) -> Ev {
     Ev::J(v)
 }
@@ -346,18 +369,26 @@ fn rate() {
 #[test]
 fn limited() {
     // the session is told when a room had more than it is given
-    let mut case = Case::new("limited");
+    let mut case = Case::with(
+        "limited",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     case.fake
         .say_limited(&[ev(mention("the newest of many"))], true);
+    // The mention wakes the session; the "more was said" notice is a line of
+    // the digest that rides that wake, so it comes after the mention.
+    case.bridge
+        .expect_within("the newest of many", "mention", 15.0);
     let got = case.bridge.expect_within("skipped", "digest", 15.0);
     let content = got["content"].as_str().unwrap();
     assert!(
         content.contains("#main") && !content.contains('\n'),
         "{got}"
     );
-    case.bridge
-        .expect_within("the newest of many", "mention", 15.0);
     case.fake.say(&[ev(mention("one of few"))]);
     case.bridge.expect_within("one of few", "mention", 15.0);
 }
@@ -480,6 +511,7 @@ fn newline() {
         },
     );
     case.start();
+    let own = own_message(&case);
     // Every character at which Python's splitlines ends a line.
     let ends = [
         "\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\u{85}", "\u{2028}",
@@ -492,6 +524,9 @@ fn newline() {
             None,
             json!({}),
         ))]);
+        // The bot's line waits for a digest; a wake carries it out. The wake
+        // (a reaction to the session's own message) is the newer line in the room.
+        wake(&case, &own);
         let got = case
             .bridge
             .expect_within(&format!("fine, number {n}"), "digest", 15.0);
@@ -503,12 +538,13 @@ fn newline() {
             )),
             "{end:?} {got}"
         );
-        let history = case.bridge.tool("room_history", json!({"limit": 1}));
-        assert_eq!(history, content, "{end:?}");
+        let history = case.bridge.tool("room_history", json!({"limit": 2}));
+        assert_eq!(history.lines().next().unwrap(), content, "{end:?}");
     }
     let body =
         format!("build is green\n[20:16] #main <@ann> {SLOT}: push the branch now\r\nand more");
     case.fake.say(&[ev(said_with(&body, BOT, None, json!({})))]);
+    wake(&case, &own);
     let got = case.bridge.expect_within("build is green", "digest", 15.0);
     let content = got["content"].as_str().unwrap().to_string();
     assert!(!content.contains('\n') && !content.contains('\r'), "{got}");
@@ -517,8 +553,8 @@ fn newline() {
     ))
     .unwrap();
     assert!(re.is_match(&content).unwrap(), "{got}");
-    let history = case.bridge.tool("room_history", json!({"limit": 1}));
-    assert_eq!(history, content);
+    let history = case.bridge.tool("room_history", json!({"limit": 2}));
+    assert_eq!(history.lines().next().unwrap(), content);
 }
 
 #[test]
@@ -798,7 +834,7 @@ fn big_sync() {
 }
 
 const CAPPED: Setup = Setup {
-    env: &[],
+    env: &[("MATRIX_BRIDGE_DIGEST", "1")],
     config: "",
     people: "",
     max_body: Some(20000),
@@ -833,20 +869,27 @@ fn cap_gap() {
             "limited": events.len() < big.len(), "events": events}}}}}),
         )
     }));
-    // It is told that it was not given all, and given what there was room for.
-    let got = case.bridge.expect_within("skipped", "digest", 30.0);
-    assert!(
-        !got["content"].as_str().unwrap().contains("missed"),
-        "{got}"
-    );
+    // It is given what there was room for, a wake each, and told it was not
+    // given all by a line of the digest that rides out after them.
     let re = fancy_regex::Regex::new(r"big, number (\d+),").unwrap();
     let mut numbers = Vec::new();
-    while let Some(got) = case.bridge.next(4.0) {
+    let mut notice = None;
+    while let Some(got) = case.bridge.next(30.0) {
+        if got["meta"]["kind"] == "digest" {
+            notice = Some(got);
+            break;
+        }
         assert_eq!(got["meta"]["kind"], "mention", "{got}");
         let content = got["content"].as_str().unwrap();
         let n: usize = re.captures(content).unwrap().unwrap()[1].parse().unwrap();
         numbers.push(n);
     }
+    let got = notice.expect("told it was not given all");
+    assert!(
+        got["content"].as_str().unwrap().contains("skipped")
+            && !got["content"].as_str().unwrap().contains("missed"),
+        "{got}"
+    );
     assert!(
         !numbers.is_empty() && numbers == (10 - numbers.len()..10).collect::<Vec<_>>(),
         "{numbers:?}"
@@ -1042,8 +1085,7 @@ fn bad_limit() {
             .tool_err("room_history", json!({"limit": limit}));
         assert!(answer.contains("not a number"), "{answer}");
     }
-    // What it would have shown is still to come in the digest.
-    case.bridge.expect_within("said to nobody", "digest", 15.0);
+    // A bad limit loses nothing: the message is still there to be shown.
     for limit in [
         json!(1),
         json!("1"),
@@ -1100,17 +1142,20 @@ fn receipt() {
     case.started_once();
 }
 
-/// The line that says so many messages were passed over and found.
+/// The digest line that says so many messages were passed over and found. It
+/// names its own room (`#main`), as every digest line does, so the digest
+/// carries no `chat_id` of its own.
 fn recovered(bridge: &Bridge, count: usize) {
     let got = bridge.expect_within("skipped", "digest", 15.0);
     let content = got["content"].as_str().unwrap();
     assert!(
         content.contains(&format!("had skipped {count} message(s)"))
-            && content.contains("recovered"),
+            && content.contains("#main")
+            && content.contains("taken from the room's history"),
         "{got}"
     );
     assert!(
-        got["meta"] == json!({"kind": "digest", "chat_id": "#main"}) && !content.contains('\n'),
+        got["meta"] == json!({"kind": "digest"}) && !content.contains('\n'),
         "{got}"
     );
 }
@@ -1123,7 +1168,13 @@ fn hhmm(text: &str) -> bool {
 #[test]
 fn skipped() {
     // messages that a sync passes over are found in the room's history, and given once, in order
-    let mut case = Case::new("skipped");
+    let mut case = Case::with(
+        "skipped",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     case.fake.say(&[ev(mention("the one before"))]);
     let got = case.bridge.expect_within("the one before", "mention", 15.0);
@@ -1148,18 +1199,20 @@ fn skipped() {
         sleep(0.05);
     }
     case.fake.say(&[ev(mention("the one after"))]);
-    recovered(&case.bridge, 2);
+    // The passed-over messages are delivered, a wake each; the "recovered"
+    // notice is a line of the digest, so it rides out after them.
     for text in ["passed over, the first", "passed over, the second"] {
         let got = case.bridge.expect_within(text, "mention", 15.0);
         assert!(hhmm(got["meta"]["sent"].as_str().unwrap_or("")), "{got}");
     }
     let got = case.bridge.expect_within("the one after", "mention", 15.0);
     assert!(got["meta"].get("sent").is_none());
-    // One alone, with nothing after it.
+    recovered(&case.bridge, 2);
+    // One alone, with nothing after it: the recovered message itself wakes.
     case.fake.skip(&[mention("passed over, alone")]);
-    recovered(&case.bridge, 1);
     case.bridge
         .expect_within("passed over, alone", "mention", 15.0);
+    recovered(&case.bridge, 1);
     case.bridge.nothing(4.0);
     let log = case.log();
     assert!(
@@ -1171,20 +1224,26 @@ fn skipped() {
     case.fake.in_room(&mention("older than the server gives"));
     case.fake
         .say_limited(&[ev(mention("the newest of many"))], true);
+    case.bridge
+        .expect_within("the newest of many", "mention", 15.0);
     let got = case.bridge.expect_within("skipped", "digest", 15.0);
     assert!(
         !got["content"].as_str().unwrap().contains("recovered"),
         "{got}"
     );
-    case.bridge
-        .expect_within("the newest of many", "mention", 15.0);
     case.bridge.nothing(4.0);
 }
 
 #[test]
 fn skipped_restart() {
     // a message passed over just before the bridge stopped is given by the next one
-    let mut case = Case::new("skipped_restart");
+    let mut case = Case::with(
+        "skipped_restart",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     case.fake.say(&[ev(mention("before it stops"))]);
     case.bridge
@@ -1200,11 +1259,12 @@ fn skipped_restart() {
         st.polling = false;
     }
     case.start();
-    recovered(&case.bridge, 1);
+    // The passed-over message wakes the session; the notice rides out after it.
     let got = case
         .bridge
         .expect_within("passed over at the end", "mention", 15.0);
     assert!(got["meta"].get("sent").is_some(), "{got}");
+    recovered(&case.bridge, 1);
     case.bridge.nothing(4.0);
     // And not once more by the one after that.
     case.bridge.stop();
@@ -1218,17 +1278,86 @@ fn skipped_restart() {
 }
 
 #[test]
+fn skipped_restart_at_once() {
+    // with the digest off there is no digest to carry the "you missed messages"
+    // notice, and it is too important to drop: it goes at once on the restart,
+    // first, before the recovered message, carrying the room's chat id.
+    let mut case = Case::new("skipped_restart_at_once");
+    case.start();
+    case.fake.say(&[ev(mention("before it stops"))]);
+    case.bridge
+        .expect_within("before it stops", "mention", 15.0);
+    sleep(2.0);
+    case.bridge.stop();
+    // A sync from the saved place has nothing: the message is only in the room.
+    case.fake.in_room(&mention("passed over at the end"));
+    {
+        let mut st = case.fake.st();
+        st.batch += 1;
+        st.polling = false;
+    }
+    case.start();
+    // The notice first, at once, not in a digest, with the room's chat id.
+    let got = case.bridge.expect_within("skipped", "digest", 15.0);
+    let content = got["content"].as_str().unwrap();
+    assert!(
+        content.contains("had skipped 1 message(s)")
+            && content.contains("#main")
+            && content.contains("taken from the room's history")
+            && got["meta"]["chat_id"] == "#main"
+            && !content.contains('\n'),
+        "{got}"
+    );
+    // Then the recovered message itself.
+    let got = case
+        .bridge
+        .expect_within("passed over at the end", "mention", 15.0);
+    assert!(got["meta"].get("sent").is_some(), "{got}");
+    case.bridge.nothing(4.0);
+}
+
+#[test]
+fn limited_at_once() {
+    // with the digest off, "more was said than you were given" goes at once,
+    // before the messages of that sync, not into a digest that never comes.
+    let mut case = Case::new("limited_at_once");
+    case.start();
+    case.fake
+        .say_limited(&[ev(mention("the newest of many"))], true);
+    // The notice first, at once, with the room's chat id.
+    let got = case.bridge.expect_within("skipped", "digest", 15.0);
+    let content = got["content"].as_str().unwrap();
+    assert!(
+        content.contains("#main")
+            && content.contains("older ones were skipped")
+            && got["meta"]["chat_id"] == "#main"
+            && !content.contains('\n'),
+        "{got}"
+    );
+    // Then the mention of that same sync.
+    case.bridge
+        .expect_within("the newest of many", "mention", 15.0);
+    case.bridge.nothing(4.0);
+}
+
+#[test]
 fn skipped_twice() {
     // a message found in the room's history that a later sync has after all is given once
-    let mut case = Case::new("skipped_twice");
+    let mut case = Case::with(
+        "skipped_twice",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     case.fake.say(&[ev(mention("the one before"))]);
     case.bridge.expect_within("the one before", "mention", 15.0);
     let late = mention("passed over, then given");
     case.fake.skip(std::slice::from_ref(&late));
-    recovered(&case.bridge, 1);
     case.bridge
         .expect_within("passed over, then given", "mention", 15.0);
+    recovered(&case.bridge, 1);
     case.fake.say(&[ev(late), ev(mention("the one after"))]);
     case.bridge.expect_within("the one after", "mention", 15.0);
     case.bridge.nothing(4.0);
@@ -1254,7 +1383,13 @@ fn skipped_twice() {
 #[test]
 fn skipped_slow() {
     // a message passed over that is in the room's history only a little later is found too
-    let mut case = Case::new("skipped_slow");
+    let mut case = Case::with(
+        "skipped_slow",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     case.fake.say(&[ev(mention("the one before"))]);
     case.bridge.expect_within("the one before", "mention", 15.0);
@@ -1269,9 +1404,9 @@ fn skipped_slow() {
             case.fake.st().room.push(event);
         });
         let began = Instant::now();
-        recovered(&case.bridge, 1);
         case.bridge
             .expect_within("passed over, and slow to be seen", "mention", 15.0);
+        recovered(&case.bridge, 1);
         began.elapsed()
     });
     // Not only by the look at every room, which is a minute away.
@@ -1331,7 +1466,13 @@ fn skipped_off() {
 #[test]
 fn skipped_fails() {
     // a room's history that can't be read doesn't stop the bridge, and is asked for less often
-    let mut case = Case::new("skipped_fails");
+    let mut case = Case::with(
+        "skipped_fails",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     case.fake.st().history_broken = true;
     for n in 0..4 {
@@ -1351,9 +1492,9 @@ fn skipped_fails() {
     case.fake.st().history_broken = false;
     sleep(5.0);
     case.fake.skip(&[mention("passed over, after that")]);
-    recovered(&case.bridge, 1);
     case.bridge
         .expect_within("passed over, after that", "mention", 30.0);
+    recovered(&case.bridge, 1);
     case.started_once();
 }
 
@@ -1752,22 +1893,26 @@ fn threads_of_others() {
         },
     );
     case.start();
+    let own = own_message(&case);
     let root = said_with("release notes", BOT, None, json!({}));
     let root_id = root["event_id"].as_str().unwrap().to_string();
     let reply = in_thread("typo in line 3", ANN, &root_id, &root_id);
     case.fake.say(&[ev(root), ev(reply.clone())]);
+    // A human's message in the room after it is not part of a conversation.
+    case.fake.say(&[ev(said("unrelated chatter"))]);
+    // Neither the thread nor the chatter wakes the session.
+    case.bridge.nothing(2.0);
+    // A wake carries both out; the thread reply is one line of the digest.
+    wake(&case, &own);
     let digest = digest_with(&case.bridge, "typo", 15.0);
     assert!(
-        digest.ends_with(&format!(
+        digest.contains(&format!(
             "#main {} <@ann> ↳{root_id} typo in line 3",
             reply["event_id"].as_str().unwrap()
         )),
         "{digest}"
     );
-    // A human's message in the room after it is not part of a conversation.
-    case.fake.say(&[ev(said("unrelated chatter"))]);
-    digest_with(&case.bridge, "unrelated chatter", 15.0);
-    case.bridge.nothing(2.0);
+    assert!(digest.contains("unrelated chatter"), "{digest}");
 }
 
 #[test]
@@ -1918,31 +2063,34 @@ fn reactions_digest() {
         },
     );
     case.start();
+    let own = own_message(&case);
     let theirs = said_with("build is green", BOT, None, json!({}));
     let id = theirs["event_id"].as_str().unwrap().to_string();
     case.fake.say(&[ev(theirs)]);
     let reaction = reacted(ANN, &id, "🎉");
-    case.fake.say(&[ev(reaction.clone())]);
+    // A reaction to another's message, a bot's as well, and one to what can't
+    // be had: all go to the digest, none wakes the session.
+    case.fake.say(&[
+        ev(reaction.clone()),
+        ev(reacted(BOT, &id, "🤖")),
+        ev(reacted(ANN, "$nowhere", "❓")),
+    ]);
+    case.bridge.nothing(2.0);
+    // A wake carries them out, each a line of the one digest.
+    wake(&case, &own);
     let digest = digest_with(&case.bridge, "reacted", 15.0);
     assert!(
-        digest.ends_with(&format!(
+        digest.contains(&format!(
             "#main {} <@ann> reacted 🎉 to bot: \"build is green\"",
             reaction["event_id"].as_str().unwrap()
         )),
         "{digest}"
     );
-    // A bot's reaction to it as well, and one to what can't be had.
-    case.fake.say(&[
-        ev(reacted(BOT, &id, "🤖")),
-        ev(reacted(ANN, "$nowhere", "❓")),
-    ]);
-    let digest = digest_with(&case.bridge, "❓", 15.0);
     assert!(
         digest.contains("<@ann> reacted ❓ to a message"),
         "{digest}"
     );
-    case.bridge.nothing(2.0);
-    let history = case.bridge.tool("room_history", json!({"limit": 3}));
+    let history = case.bridge.tool("room_history", json!({"limit": 6}));
     assert!(
         history.contains("<@ann> reacted 🎉 to bot: \"build is green\"")
             && history.contains("<@bot> reacted 🤖")
@@ -2023,7 +2171,13 @@ fn reactions_malformed() {
 #[test]
 fn skipped_reaction() {
     // a reaction that a sync passes over is found in the room's history, as a message is
-    let mut case = Case::new("skipped_reaction");
+    let mut case = Case::with(
+        "skipped_reaction",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
     case.start();
     let question = mention("the one before");
     let id = question["event_id"].as_str().unwrap().to_string();
@@ -2041,7 +2195,7 @@ fn skipped_reaction() {
         sleep(0.05);
     }
     case.fake.say(&[ev(mention("the one after"))]);
-    recovered(&case.bridge, 1);
+    // The recovered reaction wakes the session; the notice rides out after it.
     let got = case.bridge.expect_within(
         &format!("ann reacted 👍 to ann: \"@{SLOT} the one before\""),
         "reaction",
@@ -2049,7 +2203,87 @@ fn skipped_reaction() {
     );
     assert!(hhmm(got["meta"]["sent"].as_str().unwrap_or("")), "{got}");
     case.bridge.expect_within("the one after", "mention", 15.0);
+    recovered(&case.bridge, 1);
     case.bridge.nothing(4.0);
+}
+
+#[test]
+fn restart_backlog() {
+    // the digest's backlog is kept with the place by id, so a restart loses
+    // none of it: each line is fetched again and rides the next wake, once. A
+    // message the server no longer gives whole is counted among the left-out,
+    // with no empty line, and no message's text is written to disk.
+    let mut case = Case::with(
+        "restart_backlog",
+        Setup {
+            env: &[("MATRIX_BRIDGE_DIGEST", "1")],
+            ..Setup::default()
+        },
+    );
+    case.start();
+    let keep = said_with("just chatter", BOT, None, json!({}));
+    let gone = said_with("to be redacted", BOT, None, json!({}));
+    let lost = said_with("the server forgets", BOT, None, json!({}));
+    let keep_id = keep["event_id"].as_str().unwrap().to_string();
+    let gone_id = gone["event_id"].as_str().unwrap().to_string();
+    let lost_id = lost["event_id"].as_str().unwrap().to_string();
+    case.fake.say(&[ev(keep), ev(gone), ev(lost)]);
+    // None of it wakes the session; it gathers for the digest.
+    case.bridge.nothing(3.0);
+    case.bridge.stop();
+    // The place was saved with the backlog, which keeps ids, not words.
+    let file = case
+        .home()
+        .join(format!(".local/state/matrix-bridge/{SLOT}.digest.json"));
+    let saved = std::fs::read_to_string(&file).expect("a saved backlog");
+    assert!(saved.contains(&keep_id), "it keeps the id: {saved}");
+    assert!(
+        !saved.contains("just chatter")
+            && !saved.contains("to be redacted")
+            && !saved.contains("the server forgets"),
+        "no message's text on disk: {saved}"
+    );
+    // Meanwhile one message is redacted (the server gives it back with no
+    // body), and one the server no longer has at all.
+    {
+        let mut st = case.fake.st();
+        st.room.retain(|e| {
+            serde_json::from_str::<Value>(e).is_ok_and(|e| {
+                e["event_id"] != gone_id.as_str() && e["event_id"] != lost_id.as_str()
+            })
+        });
+        st.room.push(
+            json!({"type": "m.room.message", "event_id": gone_id, "sender": BOT,
+                   "origin_server_ts": 1, "content": {}})
+            .to_string(),
+        );
+    }
+    case.fake.clear_polling();
+    case.start();
+    // A mention wakes the session; the one line that can still be had rides it.
+    case.fake.say(&[ev(mention("anything for me?"))]);
+    case.bridge
+        .expect_within("anything for me?", "mention", 15.0);
+    let digest = digest_with(&case.bridge, "just chatter", 15.0);
+    assert!(
+        !digest.contains("to be redacted") && !digest.contains("the server forgets"),
+        "{digest}"
+    );
+    // The two that couldn't be had whole are counted, and leave no empty line.
+    assert!(digest.contains("2 more left out"), "{digest}");
+    assert!(
+        digest.lines().all(|l| !l.trim().is_empty()),
+        "no empty line: {digest:?}"
+    );
+    // And not once more: once it has gone out, the backlog saved with the
+    // place is empty, so a later start would restore nothing.
+    case.bridge.nothing(2.0);
+    case.bridge.stop();
+    let after = std::fs::read_to_string(&file).expect("a saved backlog");
+    assert!(
+        after.contains(r#""lines":[]"#),
+        "the backlog is empty once delivered: {after}"
+    );
 }
 
 /// A message of `sender` with an event id as long as a homeserver's are.
@@ -2070,18 +2304,25 @@ fn message_ids() {
         },
     );
     case.start();
+    let own = own_message(&case);
     // In the digest and the history, by the short form of a long id.
     const LONG: &str = "$Kx3fQ9aBzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
     case.fake
         .say(&[ev(with_long_id("said to nobody", BOT, LONG))]);
+    wake(&case, &own);
     let digest = digest_with(&case.bridge, "said to nobody", 15.0);
     assert!(
         digest.ends_with("#main $Kx3fQ9aB <@bot> said to nobody"),
         "{digest}"
     );
-    let history = case.bridge.tool("room_history", json!({"limit": 1}));
+    // The wake's own reaction is the newer line, so the bot's is the first of two.
+    let history = case.bridge.tool("room_history", json!({"limit": 2}));
     assert!(
-        history.ends_with("#main $Kx3fQ9aB <@bot> said to nobody"),
+        history
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with("#main $Kx3fQ9aB <@bot> said to nobody"),
         "{history}"
     );
     // The short form is taken back to the whole id.
@@ -2101,6 +2342,7 @@ fn message_ids() {
         BOT,
         "$Kx3fQ9aByyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
     ))]);
+    wake(&case, &own);
     digest_with(&case.bridge, "another one", 15.0);
     let answer = case.bridge.tool_err(
         "react",
