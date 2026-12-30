@@ -1,6 +1,6 @@
 //! What each joined room is called and whether it's a direct chat.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -16,6 +16,9 @@ pub struct Rooms {
     pub direct: IndexMap<String, String>,
     /// Rooms that are encrypted, of which the bridge can read nothing.
     pub encrypted: HashSet<String>,
+    /// room id -> the accounts joined to it, as its member state says. A room
+    /// that has no entry is one whose members aren't known.
+    members: HashMap<String, HashSet<String>>,
 }
 
 impl Rooms {
@@ -31,8 +34,29 @@ impl Rooms {
                 Some(State::Name(name)) if !self.label.contains_key(room_id) => {
                     self.label.insert(room_id.to_string(), format!("#{name}"));
                 }
-                Some(State::Member(member)) if member.direct && member.user == me => {
-                    if let Some(sender) = event.sender.filter(|s| s != me) {
+                Some(State::Member(member)) => {
+                    match member.membership.as_deref() {
+                        Some("join") => {
+                            self.members
+                                .entry(room_id.to_string())
+                                .or_default()
+                                .insert(member.user.clone());
+                        }
+                        // Left, banned, invited but not yet joined: not in the
+                        // room. A room first seen by such an event is known to
+                        // have at least that account out of it.
+                        Some(_) => {
+                            self.members
+                                .entry(room_id.to_string())
+                                .or_default()
+                                .remove(&member.user);
+                        }
+                        None => {}
+                    }
+                    if member.direct
+                        && member.user == me
+                        && let Some(sender) = event.sender.filter(|s| s != me)
+                    {
                         self.direct.insert(room_id.to_string(), sender);
                     }
                 }
@@ -65,6 +89,12 @@ impl Rooms {
                 }
             }
         }
+    }
+
+    /// The accounts joined to a room, if its members are known (its state has
+    /// been read); `None` when they aren't, so a caller keeps rather than drops.
+    pub fn members_of(&self, room_id: &str) -> Option<&HashSet<String>> {
+        self.members.get(room_id)
     }
 
     pub fn set_direct(&mut self, room_id: &str, peer: &str) {
@@ -113,6 +143,43 @@ mod tests {
         assert_eq!(rooms.name("!a"), "#Room");
         assert_eq!(rooms.by_label("#room"), Some("!a"));
         assert_eq!(rooms.name("!b"), "!b");
+    }
+
+    #[test]
+    fn members_from_the_state() {
+        let member = |who: &str, membership: &str| {
+            raw(
+                json!({"type": "m.room.member", "state_key": who, "sender": who,
+                       "content": {"membership": membership}}),
+            )
+        };
+        // A room with no member event: its members aren't known.
+        let mut rooms = Rooms::default();
+        rooms.learn(
+            "@me:s",
+            "!q",
+            [raw(
+                json!({"type": "m.room.name", "content": {"name": "q"}}),
+            )]
+            .iter(),
+        );
+        assert_eq!(rooms.members_of("!q"), None);
+        // Joined is in; left and banned are out again; invited isn't in yet.
+        let events = [
+            member("@ann:s", "join"),
+            member("@bob:s", "join"),
+            member("@bob:s", "leave"),
+            member("@cat:s", "join"),
+            member("@cat:s", "ban"),
+            member("@dan:s", "invite"),
+        ];
+        rooms.learn("@me:s", "!a", events.iter());
+        let members = rooms.members_of("!a").expect("members are known");
+        assert!(members.contains("@ann:s"), "{members:?}");
+        assert!(!members.contains("@bob:s"), "{members:?}");
+        assert!(!members.contains("@cat:s"), "{members:?}");
+        assert!(!members.contains("@dan:s"), "{members:?}");
+        assert_eq!(members.len(), 1);
     }
 
     #[test]

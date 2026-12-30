@@ -523,6 +523,11 @@ impl Config {
         self.humans.iter().any(|h| h == user_id)
     }
 
+    /// Whether `sender` is the user's own account (`people.user`).
+    pub fn is_user(&self, sender: &str) -> bool {
+        self.user.as_deref().map(|u| self.user_id(u)).as_deref() == Some(sender)
+    }
+
     /// Whether an account is a notifier (see [`Role::announce`]): heard only
     /// when it `@`-names the account. Named without `@` or the server, as the
     /// bots are.

@@ -1,7 +1,7 @@
 //! Who is heard, and how: what becomes of a message of somebody else, by
 //! where it was said, who said it and whom it addresses.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,16 @@ pub struct Related<'a> {
     pub reply_mine: bool,
 }
 
+/// A message of somebody else's that is being routed: where it is, who sent
+/// it, whether the room is a direct chat, and what it says.
+#[derive(Clone, Copy)]
+pub struct Incoming<'a> {
+    pub room_id: &'a str,
+    pub sender: &'a str,
+    pub direct: bool,
+    pub msg: &'a Message,
+}
+
 /// A thread: whether the account is in it, and its latest message.
 struct Thread {
     joined: bool,
@@ -39,6 +49,8 @@ pub enum Route {
     },
     /// It is kept for the next digest.
     Digest,
+    /// It is kept only in the history: not pushed, and not in the digest.
+    Drop,
 }
 
 /// The conversations the account is in, what each bot has been allowed of
@@ -118,6 +130,25 @@ impl Router {
         mentions.user_ids.iter().any(|u| u == me) || format::names(&msg.body, &self.cfg.nick, false)
     }
 
+    /// Whether a notice names an account other than this one that is in the
+    /// room. A word with an `@` isn't always a name (a title's "@sha256"), so
+    /// a name counts only if it resolves to a member; with no member list
+    /// (`None`) nothing counts, and the caller keeps the notice.
+    fn names_member(
+        &self,
+        msg: &Message,
+        mentions: &Mentions,
+        members: Option<&HashSet<String>>,
+    ) -> bool {
+        let Some(members) = members else {
+            return false;
+        };
+        mentions.user_ids.iter().any(|u| members.contains(u))
+            || format::at_names(&msg.body)
+                .iter()
+                .any(|name| members.contains(&self.cfg.user_id(name)))
+    }
+
     /// From a human a bare name counts; from a bot only @name does, so a
     /// bot's report that has the name as a word in it doesn't summon anyone.
     fn mentions_me(&self, me: &str, msg: &Message, mentions: &Mentions, human: bool) -> bool {
@@ -164,20 +195,23 @@ impl Router {
         direct: bool,
         msg: &Message,
     ) -> Route {
-        self.route_related(me, room_id, sender, direct, msg, Related::default())
+        self.route_related(
+            me,
+            Incoming {
+                room_id,
+                sender,
+                direct,
+                msg,
+            },
+            Related::default(),
+            None,
+        )
     }
 
-    /// What becomes of a message of somebody else that may be in a thread,
-    /// or answer one of the account's own.
-    ///
-    /// A thread is a conversation of those in it: whoever started it, wrote
-    /// in it, or was named in it (from then on). What is said in one the
-    /// account is in is pushed as kind "thread"; in one it isn't, it is for
-    /// the digest, even where a conversation is going on in the room. Nothing
-    /// said in a thread starts or keeps up a conversation in the room. A
-    /// reply to one of the account's own messages outside a thread is pushed
-    /// as kind "reply", and is part of a conversation as a mention is.
-    pub fn route_related(
+    /// As `route_related`, with no member list (so a notice that names someone
+    /// is kept, not dropped): what most tests want.
+    #[cfg(test)]
+    fn route_rel(
         &mut self,
         me: &str,
         room_id: &str,
@@ -186,25 +220,68 @@ impl Router {
         msg: &Message,
         related: Related,
     ) -> Route {
+        self.route_related(
+            me,
+            Incoming {
+                room_id,
+                sender,
+                direct,
+                msg,
+            },
+            related,
+            None,
+        )
+    }
+
+    /// What becomes of a message of somebody else that may be in a thread,
+    /// or answer one of the account's own.
+    ///
+    /// A thread is a conversation of those in it: whoever started it, wrote
+    /// in it, or was named in it (from then on). In one the account is in, a
+    /// message is pushed as kind "thread" when it answers one of the account's
+    /// own or is the user's own line; one that names the account is a
+    /// "mention", as anywhere. Anything else, as what is said in a thread it
+    /// isn't in, is for the digest, even where a conversation is going on in
+    /// the room. Nothing said in a thread starts or keeps up a conversation in
+    /// the room. A
+    /// reply to one of the account's own messages outside a thread is pushed
+    /// as kind "reply", and is part of a conversation as a mention is.
+    pub fn route_related(
+        &mut self,
+        me: &str,
+        incoming: Incoming,
+        related: Related,
+        members: Option<&HashSet<String>>,
+    ) -> Route {
+        let Incoming {
+            room_id,
+            sender,
+            direct,
+            msg,
+        } = incoming;
         let human = self.cfg.is_human(sender);
-        // A bridge's automatic line, such as "busy", is for people and the
-        // digest, never a push. Nor does it join a thread or start a
-        // conversation. Only a bridge's account makes one: from a human's,
-        // the marker is no reason to keep a message from the session.
+        // A bridge's automatic line, such as "busy", is for the room and the
+        // history, never a push and not the digest either: it is another
+        // session's own note, no news here. Nor does it join a thread or start
+        // a conversation. Only a bridge's account makes one, by the marker, not
+        // the text; from a human's, the marker is no reason to keep a message
+        // from the session.
         if msg.auto.is_some() && !human {
-            return Route::Digest;
+            return Route::Drop;
         }
-        // A bridge's pointer to a message of a thread the account is in: it
-        // had the message itself. As with "busy", only a bridge's account
-        // makes one.
+        // A bridge's pointer to a message of a thread the account is in goes the
+        // same way: the account had the message itself. Only a bridge makes one.
         if !human && msg.pointer.as_deref().is_some_and(|root| self.joined(root)) {
-            return Route::Digest;
+            return Route::Drop;
         }
         // A notifier account (a forge's bot): heard only when it names the
-        // account with an `@`. Everything else it says goes to the digest,
-        // whatever a conversation, a thread it is in, or an allowance would
-        // otherwise make of it; and it starts no conversation and joins no
-        // thread. A broadcast (@room) is not a notice to the account.
+        // account with an `@`. A notice it addresses to someone else who is in
+        // the room is theirs, not news for this session, so it leaves the
+        // digest too; a notice that names nobody of the room (news, a broadcast,
+        // or a word with an `@` that is no account here) is what the digest
+        // keeps. It starts no conversation and joins no thread, whatever a
+        // conversation, a thread it is in, or an allowance would otherwise make
+        // of it.
         if !human && self.cfg.is_announce(sender) {
             let mentions = msg.mentions();
             return if self.named_me(me, msg, &mentions) {
@@ -212,6 +289,8 @@ impl Router {
                     kind: "mention",
                     wants_reply: false,
                 }
+            } else if self.names_member(msg, &mentions, members) {
+                Route::Drop
             } else {
                 Route::Digest
             };
@@ -227,12 +306,19 @@ impl Router {
                 ("direct", human)
             } else if self.mentions_me(me, msg, &mentions, human) {
                 ("mention", human && named)
-            } else if self.joined(root) || related.reply_mine {
-                // Heard, but the "busy" note waits only on what addresses
-                // the account: a line in a thread it is in is not that,
-                // unless it answers one of its own.
-                ("thread", human && related.reply_mine)
+            } else if related.reply_mine {
+                // A reply to one of the account's own messages is heard, and
+                // the "busy" note is due as for any answer.
+                ("thread", human)
+            } else if self.joined(root) && self.cfg.is_user(sender) {
+                // The user's own line reaches the session in a thread it is
+                // in; it addresses no answer, so no "busy" note. In a thread
+                // it isn't in, even the user's line waits for the digest.
+                ("thread", false)
             } else {
+                // Being in the thread does not by itself wake the session: a
+                // line that neither names the account, answers one of its own,
+                // nor is the user's is for the digest.
                 return Route::Digest;
             };
             if !human && !self.bot_heard(sender, false) {
@@ -428,7 +514,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_pointer_to_a_thread_it_is_in_is_for_the_digest() {
+    fn a_pointer_to_a_thread_it_is_in_is_dropped() {
         let pointer = |root: &str| {
             Message::read(
                 &json!({
@@ -444,7 +530,7 @@ pub(super) mod tests {
         r.join_thread("$in");
         assert_eq!(
             r.route(ME, "!a", "@bot:s", false, &pointer("$in")),
-            Route::Digest
+            Route::Drop
         );
         // One it isn't in is routed as any line of the room.
         assert_eq!(
@@ -476,21 +562,21 @@ pub(super) mod tests {
         let mut r = router(&[]);
         assert_eq!(
             r.route(ME, "!a", "@bot:s", false, &auto("@me busy")),
-            Route::Digest
+            Route::Drop
         );
         assert_eq!(
             r.route(ME, "!dm", "@bot:s", true, &auto("busy")),
-            Route::Digest
+            Route::Drop
         );
         r.engage("!b");
         assert_eq!(
             r.route(ME, "!b", "@bot:s", false, &auto("busy")),
-            Route::Digest
+            Route::Drop
         );
         let thread = related(Some("$t"), true, false);
         assert_eq!(
-            r.route_related(ME, "!b", "@bot:s", false, &auto("@me busy"), thread),
-            Route::Digest
+            r.route_rel(ME, "!b", "@bot:s", false, &auto("@me busy"), thread),
+            Route::Drop
         );
         assert!(!r.engaged("!a"));
         // A bot a role names, otherwise pushed without a limit, is no exception;
@@ -501,7 +587,7 @@ pub(super) mod tests {
         ]);
         assert_eq!(
             named.route(ME, "!a", "@pal:s", false, &auto("@me busy")),
-            Route::Digest
+            Route::Drop
         );
         assert_eq!(
             named.route(ME, "!a", "@pal:s", false, &said("@me busy")),
@@ -762,7 +848,7 @@ pub(super) mod tests {
         // In a thread the account is in, not naming: the digest, not "thread".
         b.join_thread("$t");
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@crier:s",
@@ -790,6 +876,38 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn a_notice_to_a_member_leaves_the_digest() {
+        let mut b = router(&[("MATRIX_BRIDGE_ROLE", "keeper")]);
+        let here: HashSet<String> = ["@other:s".to_string()].into_iter().collect();
+        let mut notice = |text: &str, members: Option<&HashSet<String>>| {
+            b.route_related(
+                ME,
+                Incoming {
+                    room_id: "!a",
+                    sender: "@crier:s",
+                    direct: false,
+                    msg: &said(text),
+                },
+                Related::default(),
+                members,
+            )
+        };
+        // A word with an `@` that is no account here is no name: the digest keeps it.
+        assert_eq!(notice("@sha256 built", Some(&here)), Route::Digest);
+        // A member named: theirs, so it leaves the digest.
+        assert_eq!(notice("@other patch opened", Some(&here)), Route::Drop);
+        // A label beside a member is still the member's notice.
+        assert_eq!(notice("@sha256 @other done", Some(&here)), Route::Drop);
+        // Naming this account among the labels is a mention, pushed.
+        assert_eq!(
+            notice("@sha256 @me look", Some(&here)),
+            push("mention", false)
+        );
+        // With no member list known, a named notice is kept, not dropped.
+        assert_eq!(notice("@other patch opened", None), Route::Digest);
+    }
+
     fn related(thread: Option<&str>, root_mine: bool, reply_mine: bool) -> Related<'_> {
         Related {
             thread,
@@ -805,13 +923,14 @@ pub(super) mod tests {
         // In a thread it isn't in: for the digest, even in a conversation.
         b.engage("!a");
         assert_eq!(
-            b.route_related(ME, "!a", "@ann:s", false, &said("hi"), thread("$t")),
+            b.route_rel(ME, "!a", "@ann:s", false, &said("hi"), thread("$t")),
             Route::Digest
         );
-        // One it started: pushed, and it is in it from then on. A line there
-        // that doesn't address it waits on no answer: no "busy" note
+        // One it started: it is in it from then on, but a line there from
+        // somebody else, naming nobody and answering none of its own, is for
+        // the digest: being in the thread does not by itself wake it.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",
@@ -819,18 +938,18 @@ pub(super) mod tests {
                 &said("hi"),
                 related(Some("$mine"), true, false)
             ),
-            push("thread", false)
+            Route::Digest
         );
         assert!(b.joined("$mine"));
         assert_eq!(
-            b.route_related(ME, "!b", "@ann:s", false, &said("more"), thread("$mine")),
-            push("thread", false)
+            b.route_rel(ME, "!b", "@ann:s", false, &said("more"), thread("$mine")),
+            Route::Digest
         );
         // Nothing said in a thread is a conversation in the room.
         assert!(!b.engaged("!b"));
         // Named in one: a mention, and in the thread from then on.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",
@@ -841,7 +960,7 @@ pub(super) mod tests {
             push("mention", true)
         );
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",
@@ -849,12 +968,13 @@ pub(super) mod tests {
                 &said("and this"),
                 thread("$named")
             ),
-            push("thread", false)
+            Route::Digest
         );
-        // A line there for somebody else, in a thread the account is in:
-        // heard, and no "busy" note for it.
+        // A line there for somebody else, in a thread the account is in, is
+        // for the digest: a thread it was named in does not wake it on every
+        // later line.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",
@@ -862,18 +982,18 @@ pub(super) mod tests {
                 &said("@other your turn"),
                 thread("$named")
             ),
-            push("thread", false)
+            Route::Digest
         );
         assert!(!b.engaged("!b"));
         // @room in a thread is heard, but doesn't put it in the thread.
         assert_eq!(
-            b.route_related(ME, "!b", "@ann:s", false, &said("@room hi"), thread("$all")),
+            b.route_rel(ME, "!b", "@ann:s", false, &said("@room hi"), thread("$all")),
             push("mention", false)
         );
         assert!(!b.joined("$all"));
         // An answer to its own message in somebody else's thread is heard.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",
@@ -888,16 +1008,72 @@ pub(super) mod tests {
         assert_eq!(b.latest("$t"), "$t");
         b.in_thread("$t", "$t2");
         assert_eq!(b.latest("$t"), "$t2");
-        // A bot's in a thread it is in count as its other messages do.
+        // A bot's line in a thread it is in, naming nobody, is for the digest
+        // at once: being in the thread doesn't make it heard.
         b.join_thread("$bots");
-        for _ in 0..2 {
-            assert_eq!(
-                b.route_related(ME, "!b", "@bot:s", false, &said("x"), thread("$bots")),
-                push("thread", false)
-            );
-        }
         assert_eq!(
-            b.route_related(ME, "!b", "@bot:s", false, &said("x"), thread("$bots")),
+            b.route_rel(ME, "!b", "@bot:s", false, &said("x"), thread("$bots")),
+            Route::Digest
+        );
+    }
+
+    #[test]
+    fn the_user_is_heard_in_a_thread_it_is_in() {
+        let cfg = Arc::new(
+            Config::from(
+                "homeserver.server_name = \"s\"\n\
+                 people.user = \"boss\"\n\
+                 people.humans = [\"ann\"]\n",
+                &|n: &str| (n == "MATRIX_BRIDGE_NICK").then(|| "me".to_string()),
+            )
+            .unwrap(),
+        );
+        assert!(cfg.is_user("@boss:s") && !cfg.is_user("@ann:s"));
+        let mut b = Router::new(cfg);
+        b.join_thread("$t");
+        // The user's own line in a thread the account is in reaches the
+        // session; another human's, naming nobody, is for the digest.
+        assert_eq!(
+            b.route_rel(
+                ME,
+                "!b",
+                "@boss:s",
+                false,
+                &said("fyi"),
+                related(Some("$t"), false, false)
+            ),
+            push("thread", false)
+        );
+        assert_eq!(
+            b.route_rel(
+                ME,
+                "!b",
+                "@ann:s",
+                false,
+                &said("fyi"),
+                related(Some("$t"), false, false)
+            ),
+            Route::Digest
+        );
+    }
+
+    #[test]
+    fn a_bot_that_answers_in_a_thread_is_heard_by_its_allowance() {
+        let mut b = router(&[]);
+        let reply = || related(Some("$t"), false, true);
+        // A bot's answer to one of the account's own messages in a thread is
+        // heard, by the same allowance as its other messages (two here), and
+        // then kept for the digest.
+        assert_eq!(
+            b.route_rel(ME, "!b", "@bot:s", false, &said("re"), reply()),
+            push("thread", false)
+        );
+        assert_eq!(
+            b.route_rel(ME, "!b", "@bot:s", false, &said("re"), reply()),
+            push("thread", false)
+        );
+        assert_eq!(
+            b.route_rel(ME, "!b", "@bot:s", false, &said("re"), reply()),
             Route::Digest
         );
     }
@@ -907,7 +1083,7 @@ pub(super) mod tests {
         let mut b = router(&[]);
         // A reply to its own message: heard, and a conversation from then on.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!a",
                 "@ann:s",
@@ -920,7 +1096,7 @@ pub(super) mod tests {
         assert!(b.engaged("!a"));
         // To somebody else's, where nothing is going on: for the digest.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",
@@ -932,7 +1108,7 @@ pub(super) mod tests {
         );
         // Being named in it is a mention all the same.
         assert_eq!(
-            b.route_related(
+            b.route_rel(
                 ME,
                 "!b",
                 "@ann:s",

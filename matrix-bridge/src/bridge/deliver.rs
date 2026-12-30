@@ -8,7 +8,7 @@ use serde_json::{Map, json};
 
 use super::out::{digest_meta, guarded, is_late, one_line, push, sent_at};
 use super::record::short_id;
-use super::router::{Related, Route};
+use super::router::{Incoming, Related, Route};
 use super::{Bridge, media};
 use crate::config::{bare, short};
 use crate::error::{Error, log_err};
@@ -372,9 +372,18 @@ impl Bridge {
                 reply_mine: mine(reply_to),
             };
             let was_in = thread.is_some_and(|root| st.router.joined(root));
-            let route = st
-                .router
-                .route_related(&client.me, room_id, &sender, direct, &msg, related);
+            let members = st.rooms.members_of(room_id).cloned();
+            let route = st.router.route_related(
+                &client.me,
+                Incoming {
+                    room_id,
+                    sender: &sender,
+                    direct,
+                    msg: &msg,
+                },
+                related,
+                members.as_ref(),
+            );
             let joined_now = !was_in
                 && related.thread.is_some_and(|root| st.router.joined(root))
                 && matches!(
@@ -391,6 +400,7 @@ impl Bridge {
                     &super::record::in_thread(thread, &text),
                     event.event_id.as_deref(),
                     ts,
+                    self.keep(&sender),
                 );
             }
             (chat, route, joined_now)
@@ -463,7 +473,10 @@ impl Bridge {
                 let _ = self.receipts.0.send((room_id.to_string(), id.clone()));
             }
         }
-        if wants_reply {
+        // The "busy" note is for the user alone: only their message, left
+        // unanswered, is told it is queued. Another's wants_reply still keeps
+        // its place in a conversation; it just brings no note.
+        if wants_reply && self.cfg.is_user(&sender) {
             self.expect_reply(room_id, thread);
         }
         Ok(())
@@ -579,8 +592,14 @@ impl Bridge {
             let direct = st.rooms.direct.contains_key(room_id);
             let route = st.router.route_reaction(room_id, &sender, direct, mine);
             if route == Route::Digest {
-                st.record
-                    .for_digest(&chat, short(&sender), &text, event.event_id.as_deref(), ts);
+                st.record.for_digest(
+                    &chat,
+                    short(&sender),
+                    &text,
+                    event.event_id.as_deref(),
+                    ts,
+                    self.keep(&sender),
+                );
             }
             (chat, route)
         };
@@ -643,6 +662,20 @@ impl Bridge {
             self.st().record.remember(event_id, room_id, &sender, &text);
         }
         Some((sender, crate::format::start_of(&text, crate::format::QUOTE)))
+    }
+
+    /// How hard a line of `sender`'s holds its place in a full digest: a
+    /// human's (the user's or a protected role's) never goes, a notifier's goes
+    /// first, another's in between.
+    fn keep(&self, sender: &str) -> super::record::Keep {
+        use super::record::Keep;
+        if self.cfg.is_human(sender) {
+            Keep::Kept
+        } else if self.cfg.is_announce(sender) {
+            Keep::Notice
+        } else {
+            Keep::Normal
+        }
     }
 
     /// A message waits on an answer: if the session posts nothing in a while,

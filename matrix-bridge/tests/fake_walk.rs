@@ -816,20 +816,16 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
     );
     step("a mention that isn't answered gets one busy note");
 
-    // Another bridge's busy note (another agent's account) isn't pushed,
-    // though it names this account: it is in the digest, and the history.
+    // Another bridge's busy note (another agent's account) is dropped: it
+    // names this account, but is marked as a bridge's own, so no session is
+    // pushed it and it is not in the digest either -- only the history keeps it.
     let other = format!("[auto] pal is busy; your message is queued, @{SLOT}");
     let marked = |body: &str| {
         json!({"msgtype": "m.notice", "body": body,
                "m.mentions": {"user_ids": [walk.slot_id]}, "org.example.auto": "busy"})
     };
     agent.send(park, marked(&other));
-    let got = walk.bridge.next(8.0).expect("no digest came");
-    assert_eq!(got["meta"], json!({"kind": "digest"}), "{got}");
-    assert!(
-        got["content"].as_str().unwrap_or_default().contains(&other),
-        "{got}"
-    );
+    walk.bridge.nothing(5.0);
     assert!(
         walk.bridge
             .tool("room_history", json!({"chat_id": commons, "limit": 3}))
@@ -844,7 +840,7 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
     );
     walk.bridge
         .expect("marked, but said by a person", "mention");
-    step("another bridge's busy note is in the digest and the history, never pushed");
+    step("another bridge's busy note is in the history alone, never pushed or in the digest");
 
     walk.bridge.stop();
     walk.bridge
