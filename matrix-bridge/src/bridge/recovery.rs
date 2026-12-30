@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use super::Bridge;
 use super::deliver::is_delivered;
-use super::out::{digest_meta, guarded, one_line, push, sent_at};
+use super::out::{guarded, one_line, sent_at};
 use crate::error::{Error, log_err};
 use crate::events::{self, Event};
 use crate::handled::{Found, Handled};
@@ -127,12 +127,16 @@ impl Bridge {
                 events.iter().map(|e| e.id()).collect::<Vec<_>>().join(" ")
             ));
             let text = format!(
-                "[{}] {name}: the homeserver's sync had skipped {} message(s) here, which were recovered \
-                 from the room's history: they come now, late, with the time they were sent",
+                "[{}] {name}: the homeserver's sync had skipped {} message(s) here; they are taken \
+                 from the room's history, with the time they were sent",
                 sent_at(None),
                 events.len()
             );
-            push(&self.cfg, &text, digest_meta(Some(&name)))?;
+            // The line that says the sync's picture was incomplete. With the
+            // digest on it rides a wake like the recovered messages that follow;
+            // with the digest off it goes at once, before them (see
+            // `incomplete`).
+            self.incomplete(&room_id, &name, &text)?;
             for event in &events {
                 let handled = guarded(self.on_event(client, &room_id, event, false, true)).await;
                 if let Some(skipped) = delivered(handled)? {

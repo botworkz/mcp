@@ -8,8 +8,9 @@ of an MCP client that takes channel pushes. Its binary is `matrix-bridge`.
 - pushes what is said in the account's rooms into the session, as
   notifications on the client's channel (`bridge.channel` in the config,
   sent as `notifications/<channel>`): `mention`, `direct`, `conversation`,
-  `reaction`, `thread`, `reply`, `invite`, and a `digest` of the rest every
-  so often. A full digest leaves out notices first, then other accounts'
+  `reaction`, `thread`, `reply`, `invite`, and a `digest` of the rest, which
+  rides in on the next notification the session is woken for rather than waking
+  it on its own. A full digest leaves out notices first, then other accounts'
   lines, and never a human's; its last line says how many were left out. With
   no channel set, nothing is pushed and only the tools answer;
 - gives the session the tools `reply`, `post_image`, `react`,
@@ -201,7 +202,12 @@ of its place, for up to 10 s.
 
 When the bridge can't deliver, the session is told: one line when a room had
 more than a sync gives, one when a gap had to be skipped, and one when the
-rooms can't be followed at all (and one when they can again).
+rooms can't be followed at all (and one when they can again). The first two
+say the session's picture of a room is incomplete. With the digest on they are
+lines of it, riding the next wake rather than making one of their own; with the
+digest off (`MATRIX_BRIDGE_DIGEST` 0) there is no digest to carry them, and they
+matter too much to drop, so each goes at once, before the messages it precedes.
+The last always wakes the session.
 
 A homeserver's sync can pass a message over: its answer is past the message,
 and without it (seen with continuwuity 26.11.1). So the bridge also reads the history of a

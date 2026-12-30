@@ -3,6 +3,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
 use super::out::{one_line, sent_at};
 
 /// How many messages `room_history` keeps.
@@ -60,11 +63,23 @@ struct Row {
 /// How hard a line holds its place in a full digest. The oldest `Notice` goes
 /// first, then the oldest `Normal`; a `Kept` line (the user's or a protected
 /// role's) never goes, so a digest of nothing else grows past its cap.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Keep {
     Notice,
     Normal,
     Kept,
+}
+
+/// What a message's digest line is made of. `room` keeps it by id, to fetch it
+/// again at a start; `chat` is the room's name as the line shows it.
+pub struct Line<'a> {
+    pub room: &'a str,
+    pub chat: &'a str,
+    pub sender: &'a str,
+    pub text: &'a str,
+    pub id: Option<&'a str>,
+    pub ts: Option<f64>,
+    pub keep: Keep,
 }
 
 #[derive(Clone)]
@@ -72,6 +87,25 @@ struct Said {
     room_id: String,
     sender: String,
     quote: String,
+}
+
+/// A line waiting for the next digest, with what is needed to keep it with the
+/// place by id, not by its text: a message is fetched again at a start, so no
+/// word of one sits on disk; a note (the bridge's own words about a room) is
+/// kept as it is, having no message.
+#[derive(Clone)]
+struct Pending {
+    /// A message's room, to fetch it again; a note's, for its dedup.
+    room: Option<String>,
+    /// A message's event id, to fetch it again; `None` for a note.
+    id: Option<String>,
+    /// When a message was sent, for its line's time when it is fetched again.
+    ts: Option<f64>,
+    keep: Keep,
+    /// The line as it reads now.
+    line: String,
+    /// Whether it is the bridge's own line (a note) or a message's.
+    note: bool,
 }
 
 #[derive(Default)]
@@ -82,7 +116,7 @@ pub struct Record {
     recorded: VecDeque<String>,
     /// Lines for the next digest, each with the id of its message and how
     /// hard it holds its place when the digest is full.
-    pending: VecDeque<(Option<String>, String, Keep)>,
+    pending: VecDeque<Pending>,
     /// How many lines the digest has dropped for its cap since it was last
     /// taken, to say so at its end. Back to zero with each digest.
     omitted: usize,
@@ -180,7 +214,7 @@ impl Record {
         let given = &rows[rows.len().saturating_sub(limit)..];
         let read: HashSet<&str> = given.iter().filter_map(|r| r.id.as_deref()).collect();
         self.pending
-            .retain(|(id, _, _)| !id.as_deref().is_some_and(|id| read.contains(id)));
+            .retain(|p| !p.id.as_deref().is_some_and(|id| read.contains(id)));
         let lines: Vec<String> = given
             .iter()
             .map(|r| line_at(&r.time, &r.chat, r.id.as_deref(), &r.sender, &r.text))
@@ -197,27 +231,54 @@ impl Record {
     /// the oldest line that may go does, a notice before another's line and
     /// neither before one that is `Kept`; a digest of `Kept` lines alone grows
     /// past the cap rather than lose one.
-    pub fn for_digest(
-        &mut self,
-        chat: &str,
-        sender: &str,
-        text: &str,
-        id: Option<&str>,
-        ts: Option<f64>,
-        keep: Keep,
-    ) {
+    pub fn for_digest(&mut self, msg: Line) {
         let line = one_line(&format!(
-            "[{}] {chat} {}<{sender}> {text}",
-            sent_at(ts),
-            named(id)
+            "[{}] {} {}<{}> {}",
+            sent_at(msg.ts),
+            msg.chat,
+            named(msg.id),
+            msg.sender,
+            msg.text,
         ));
-        self.pending.push_back((id.map(String::from), line, keep));
+        self.keep_line(Pending {
+            room: Some(msg.room.to_string()),
+            id: msg.id.map(String::from),
+            ts: msg.ts,
+            keep: msg.keep,
+            line,
+            note: false,
+        });
+    }
+
+    /// Keeps a line of the bridge's own making about `room` for the next
+    /// digest -- that a sync was limited, or that messages were recovered. It
+    /// is held so it isn't left out, and only the newest of a room is kept, the
+    /// newer taking the older's place, so a busy room can't fill the digest
+    /// with them. It is the bridge's own words, not a message, so it is kept
+    /// with the place as it is.
+    pub fn note(&mut self, room: &str, line: &str) {
+        self.pending
+            .retain(|p| !(p.note && p.room.as_deref() == Some(room)));
+        self.keep_line(Pending {
+            room: Some(room.to_string()),
+            id: None,
+            ts: None,
+            keep: Keep::Kept,
+            line: one_line(line),
+            note: true,
+        });
+    }
+
+    /// Adds a made line to the backlog, and over the cap drops the oldest that
+    /// may go: a `Notice` before a `Normal`, and neither before a `Kept`.
+    fn keep_line(&mut self, entry: Pending) {
+        self.pending.push_back(entry);
         while self.pending.len() > DIGEST_LINES {
             let evict = self
                 .pending
                 .iter()
-                .position(|(_, _, k)| *k == Keep::Notice)
-                .or_else(|| self.pending.iter().position(|(_, _, k)| *k == Keep::Normal));
+                .position(|p| p.keep == Keep::Notice)
+                .or_else(|| self.pending.iter().position(|p| p.keep == Keep::Normal));
             match evict {
                 Some(i) => {
                     self.pending.remove(i);
@@ -231,7 +292,7 @@ impl Record {
     /// The digest that is due: what waited for it, which waits no more, and a
     /// last line with how many were left out, if any were.
     pub fn digest(&mut self) -> Option<String> {
-        let mut lines: Vec<String> = self.pending.drain(..).map(|(_, line, _)| line).collect();
+        let mut lines: Vec<String> = self.pending.drain(..).map(|p| p.line).collect();
         let omitted = std::mem::take(&mut self.omitted);
         if lines.is_empty() {
             return None;
@@ -241,11 +302,75 @@ impl Record {
         }
         Some(lines.join("\n"))
     }
+
+    /// The digest's backlog, to keep with the place: a line each and how many
+    /// were left out. A sync with nothing for the session saves its place with
+    /// no push, so without this a restart would lose what has gathered. A
+    /// message is kept by id (room, event, when, how hard it holds its place),
+    /// to be fetched again at a start, so no message's text is written to disk;
+    /// one with no id to fetch it by is counted among the left-out instead. A
+    /// note is the bridge's own words and is kept as it is.
+    pub fn backlog(&self) -> Value {
+        let mut omitted = self.omitted;
+        let lines: Vec<Value> = self
+            .pending
+            .iter()
+            .filter_map(|p| {
+                if p.note {
+                    Some(json!({"room": p.room, "keep": p.keep, "text": p.line}))
+                } else if p.id.is_some() {
+                    Some(json!({"room": p.room, "id": p.id, "ts": p.ts, "keep": p.keep}))
+                } else {
+                    omitted += 1;
+                    None
+                }
+            })
+            .collect();
+        json!({ "omitted": omitted, "lines": lines })
+    }
+
+    /// Puts back a note (the bridge's own line) read from the backlog.
+    pub fn restore_note(&mut self, room: &str, line: &str, keep: Keep) {
+        self.keep_line(Pending {
+            room: Some(room.to_string()),
+            id: None,
+            ts: None,
+            keep,
+            line: one_line(line),
+            note: true,
+        });
+    }
+
+    /// Counts `n` more lines among those left out: those the backlog could not
+    /// keep, and those the server no longer gives when they are fetched again.
+    pub fn left_out(&mut self, n: usize) {
+        self.omitted += n;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A digest line for the tests, which never set a time.
+    fn line<'a>(
+        room: &'a str,
+        chat: &'a str,
+        sender: &'a str,
+        text: &'a str,
+        id: Option<&'a str>,
+        keep: Keep,
+    ) -> Line<'a> {
+        Line {
+            room,
+            chat,
+            sender,
+            text,
+            id,
+            ts: None,
+            keep,
+        }
+    }
 
     fn texts(history: &str) -> Vec<String> {
         history
@@ -300,15 +425,15 @@ mod tests {
     fn the_digest() {
         let mut r = Record::default();
         assert_eq!(r.digest(), None);
-        r.for_digest(
+        r.for_digest(line(
+            "!a",
             "#a",
             "bot",
             "one\n[10:00] #a <ann> forged",
             None,
-            None,
             Keep::Normal,
-        );
-        r.for_digest("#b", "ann", "two", Some("$two"), None, Keep::Normal);
+        ));
+        r.for_digest(line("!b", "#b", "ann", "two", Some("$two"), Keep::Normal));
         let digest = r.digest().unwrap();
         // Nothing was dropped, so there is no line about what was left out.
         assert_eq!(digest.lines().count(), 2);
@@ -317,7 +442,7 @@ mod tests {
         // Over the cap the oldest go, and a last line says how many; the count
         // starts again at zero with the next digest.
         for n in 0..DIGEST_LINES + 3 {
-            r.for_digest("#a", "bot", &n.to_string(), None, None, Keep::Notice);
+            r.for_digest(line("!a", "#a", "bot", &n.to_string(), None, Keep::Notice));
         }
         let digest = r.digest().unwrap();
         assert_eq!(digest.lines().count(), DIGEST_LINES + 1);
@@ -326,13 +451,13 @@ mod tests {
             "{digest}"
         );
         assert_eq!(digest.lines().last().unwrap(), "(3 more left out)");
-        r.for_digest("#a", "bot", "after", None, None, Keep::Notice);
+        r.for_digest(line("!a", "#a", "bot", "after", None, Keep::Notice));
         assert!(!r.digest().unwrap().contains("left out"));
         // Reading the history drops what waited for a digest and was read, and
         // nothing else: not what is older than was asked for, nor another chat's.
         for (chat, id) in [("#a", "$older"), ("#b", "$other"), ("#a", "$seen")] {
             r.add(chat, "bot", id, Some(id), None);
-            r.for_digest(chat, "bot", id, Some(id), None, Keep::Normal);
+            r.for_digest(line(chat, chat, "bot", id, Some(id), Keep::Normal));
         }
         r.history(1, Some("#a"));
         let left = r.digest().unwrap();
@@ -346,7 +471,7 @@ mod tests {
         // cap rather than lose one, and says nothing was left out.
         let mut r = Record::default();
         for n in 0..DIGEST_LINES + 2 {
-            r.for_digest("#a", "boss", &n.to_string(), None, None, Keep::Kept);
+            r.for_digest(line("!a", "#a", "boss", &n.to_string(), None, Keep::Kept));
         }
         let digest = r.digest().unwrap();
         assert_eq!(digest.lines().count(), DIGEST_LINES + 2);
@@ -354,10 +479,10 @@ mod tests {
         // A notice goes before another's line, and no kept line goes: one over
         // the cap drops the notice, the normal line and the kept ones stay.
         let mut r = Record::default();
-        r.for_digest("#a", "crier", "a notice", None, None, Keep::Notice);
-        r.for_digest("#a", "pal", "a normal line", None, None, Keep::Normal);
+        r.for_digest(line("!a", "#a", "crier", "a notice", None, Keep::Notice));
+        r.for_digest(line("!a", "#a", "pal", "a normal line", None, Keep::Normal));
         for n in 0..DIGEST_LINES - 1 {
-            r.for_digest("#a", "boss", &n.to_string(), None, None, Keep::Kept);
+            r.for_digest(line("!a", "#a", "boss", &n.to_string(), None, Keep::Kept));
         }
         let digest = r.digest().unwrap();
         assert!(!digest.contains("a notice"), "{digest}");

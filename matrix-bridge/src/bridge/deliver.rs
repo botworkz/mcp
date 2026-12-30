@@ -4,10 +4,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use super::out::{digest_meta, guarded, is_late, one_line, push, sent_at};
-use super::record::short_id;
+use super::record::{Keep, Line, short_id};
 use super::router::{Incoming, Related, Route};
 use super::{Bridge, media};
 use crate::config::{bare, short};
@@ -17,6 +17,105 @@ use crate::format;
 use crate::matrix::Client;
 
 impl Bridge {
+    /// Push something the session is woken for, noting the wake so that a
+    /// digest can ride it rather than make a wake of its own.
+    fn wake(&self, text: &str, meta: Map<String, Value>) -> Result<(), Error> {
+        self.woke.store(true, std::sync::atomic::Ordering::Relaxed);
+        push(&self.cfg, text, meta)
+    }
+
+    /// Tells the session its view of a room is incomplete: a sync was limited,
+    /// or messages were taken from the room's history. It is the one line that
+    /// says the session's picture is not whole, so it is never simply dropped.
+    /// With the digest on it waits there and rides the next wake, one line per
+    /// room, the newest kept. With the digest off there is no digest to carry
+    /// it, so it goes at once -- before the messages it precedes, carrying the
+    /// room's chat id, as it did before the digest.
+    pub(super) fn incomplete(&self, room: &str, name: &str, text: &str) -> Result<(), Error> {
+        if self.cfg.digest > 0 {
+            self.st().record.note(room, text);
+            Ok(())
+        } else {
+            push(&self.cfg, text, digest_meta(Some(name)))
+        }
+    }
+
+    /// Puts back the digest's backlog kept with the place at the last start: a
+    /// note as it is, a message by fetching it again, so no message's text is
+    /// written to disk. The line is made plain -- room, sender, time and body,
+    /// with the thread's id in front so an answer still has it, but no caption.
+    /// Counted among the left-out: a message the server no longer gives, one
+    /// that isn't an `m.room.message` (a reaction's line, say), and whatever a
+    /// slow server hasn't given within `RESTORE_WAIT` in all, so a start is held
+    /// up no longer than that. Done before the session is served, so what is
+    /// restored rides the first wake like the rest.
+    pub(super) async fn restore_backlog(&self, client: &Client, saved: &Value) {
+        const RESTORE_WAIT: Duration = Duration::from_secs(10);
+        let deadline = Instant::now() + RESTORE_WAIT;
+        let omitted = saved.get("omitted").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut missed = 0;
+        for entry in saved
+            .get("lines")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let keep = entry
+                .get("keep")
+                .and_then(|k| serde_json::from_value(k.clone()).ok())
+                .unwrap_or(Keep::Normal);
+            let Some(room) = entry.get("room").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                self.st().record.restore_note(room, text, keep);
+                continue;
+            }
+            let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                missed += 1;
+                continue;
+            };
+            let ts = entry.get("ts").and_then(Value::as_f64);
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = if left.is_zero() {
+                None
+            } else {
+                tokio::time::timeout(left, client.event(room, id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|v| serde_json::from_value::<Event>(v).ok())
+                    .filter(|e| e.is("m.room.message"))
+            };
+            let made = event.as_ref().and_then(|e| {
+                let msg = Message::read(&e.content, &self.cfg.mark).ok()?;
+                if msg.body.is_empty() {
+                    return None; // deleted meanwhile: left out, not an empty line
+                }
+                let thread = Relation::read(&e.content);
+                let thread = thread.as_ref().and_then(Relation::thread);
+                let sender = e.sender.clone().unwrap_or_default();
+                Some((sender, super::record::in_thread(thread, &msg.body)))
+            });
+            match made {
+                Some((sender, body)) => {
+                    let chat = self.st().rooms.name(room);
+                    self.st().record.for_digest(Line {
+                        room,
+                        chat: &chat,
+                        sender: short(&sender),
+                        text: &body,
+                        id: Some(id),
+                        ts,
+                        keep,
+                    });
+                }
+                None => missed += 1,
+            }
+        }
+        self.st().record.left_out(omitted + missed);
+    }
+
     /// Takes in one sync. `replay` is of things as they are at a start, of
     /// which nothing is delivered. Only the session's end is an error: what
     /// else goes wrong costs the event it goes wrong with.
@@ -113,20 +212,16 @@ impl Bridge {
                 events = &events[last_messages(events, self.cfg.new_room)..];
             } else if !replay && room.timeline.limited && !self.passive {
                 // More was said than a sync gives, or than there was room for
-                // in one: the session is told that it has not been given all.
-                let told = guarded(async {
-                    let name = one_line(&self.room_name(room_id));
-                    let text = format!(
-                        "[{}] {name}: more was said here than the newest {limit} messages of it, which \
-                         follow: the older ones were skipped",
-                        sent_at(None),
-                    );
-                    push(&self.cfg, &text, digest_meta(Some(&name)))
-                });
-                match told.await {
-                    Ok(pushed) => pushed?,
-                    Err(panic) => faulty(format!("saying that {room_id} had more"), panic),
-                }
+                // in one: a line that says so. With the digest on it rides a
+                // wake rather than making one; with the digest off it goes at
+                // once (see `incomplete`).
+                let name = one_line(&self.room_name(room_id));
+                let text = format!(
+                    "[{}] {name}: more was said here than the newest {limit} messages of it: \
+                     older ones were skipped",
+                    sent_at(None),
+                );
+                self.incomplete(room_id, &name, &text)?;
             }
             for event in events {
                 let result = match event {
@@ -250,11 +345,7 @@ impl Bridge {
             meta.insert("kind".into(), json!("invite"));
             meta.insert("sender".into(), json!(bare(&sender)));
             meta.insert("chat_id".into(), json!(name));
-            push(
-                &self.cfg,
-                &format!("{} invited you to {name}", short(&sender)),
-                meta,
-            )?;
+            self.wake(&format!("{} invited you to {name}", short(&sender)), meta)?;
         }
         Ok(())
     }
@@ -394,14 +485,15 @@ impl Bridge {
                     }
                 );
             if route == Route::Digest {
-                st.record.for_digest(
-                    &chat,
-                    short(&sender),
-                    &super::record::in_thread(thread, &text),
-                    event.event_id.as_deref(),
+                st.record.for_digest(Line {
+                    room: room_id,
+                    chat: &chat,
+                    sender: short(&sender),
+                    text: &super::record::in_thread(thread, &text),
+                    id: event.event_id.as_deref(),
                     ts,
-                    self.keep(&sender),
-                );
+                    keep: self.keep(&sender),
+                });
             }
             (chat, route, joined_now)
         };
@@ -467,7 +559,7 @@ impl Bridge {
         }
         meta.insert("kind".into(), json!(kind));
         if !self.passive {
-            push(&self.cfg, &text, meta)?;
+            self.wake(&text, meta)?;
             if let Some(id) = &event.event_id {
                 // Said by the by: the next message doesn't wait for it.
                 let _ = self.receipts.0.send((room_id.to_string(), id.clone()));
@@ -592,14 +684,15 @@ impl Bridge {
             let direct = st.rooms.direct.contains_key(room_id);
             let route = st.router.route_reaction(room_id, &sender, direct, mine);
             if route == Route::Digest {
-                st.record.for_digest(
-                    &chat,
-                    short(&sender),
-                    &text,
-                    event.event_id.as_deref(),
+                st.record.for_digest(Line {
+                    room: room_id,
+                    chat: &chat,
+                    sender: short(&sender),
+                    text: &text,
+                    id: event.event_id.as_deref(),
                     ts,
-                    self.keep(&sender),
-                );
+                    keep: self.keep(&sender),
+                });
             }
             (chat, route)
         };
@@ -622,7 +715,7 @@ impl Bridge {
         }
         meta.insert("kind".into(), json!(kind));
         if !self.passive {
-            push(cfg, &format!("{} {text}", bare(&sender)), meta)?;
+            self.wake(&format!("{} {text}", bare(&sender)), meta)?;
             if let Some(id) = &event.event_id {
                 let _ = self.receipts.0.send((room_id.to_string(), id.clone()));
             }
@@ -667,8 +760,7 @@ impl Bridge {
     /// How hard a line of `sender`'s holds its place in a full digest: a
     /// human's (the user's or a protected role's) never goes, a notifier's goes
     /// first, another's in between.
-    fn keep(&self, sender: &str) -> super::record::Keep {
-        use super::record::Keep;
+    fn keep(&self, sender: &str) -> Keep {
         if self.cfg.is_human(sender) {
             Keep::Kept
         } else if self.cfg.is_announce(sender) {

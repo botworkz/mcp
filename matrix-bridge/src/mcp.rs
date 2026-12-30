@@ -426,9 +426,6 @@ pub fn start(cfg: &Arc<Config>) -> Arc<Bridge> {
         // A bridge that answers its tools but follows no room looks well and
         // is of no use: when what follows the rooms ends, so does the bridge.
         vital("following the rooms", bridge.clone().run());
-        if !passive {
-            vital("the digest", bridge.clone().digest_loop());
-        }
     }
 
     bridge

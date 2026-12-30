@@ -109,13 +109,6 @@ pub async fn taken() {
     }
 }
 
-/// When there is a session to push to: at once, for a bridge on stdio.
-pub async fn listened_to() {
-    if let Some(desk) = get() {
-        desk.until(|inner| inner.listening()).await;
-    }
-}
-
 /// When something waits and there is no session to take it: never, for a
 /// bridge on stdio.
 pub async fn unheard() {

@@ -691,8 +691,7 @@ fn caught_up(walk: &Walk, user: &Client, park: &str) {
 fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
     let (walk, user, park, model) = (&mut f.walk, &f.user, f.park.as_str(), &f.model);
     let (commons, name) = (walk.commons.clone(), walk.user.clone());
-    // Stopped with what was said still to deliver, it would start with that,
-    // and that would be in the digest first.
+    // Restart with the digest on, no engaged window, and a small bot allowance.
     caught_up(walk, user, park);
     walk.bridge.stop();
     for (k, v) in [
@@ -703,14 +702,18 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
         walk.bridge.env.insert(k.into(), v.into());
     }
     walk.bridge.start();
-    let deadline = Instant::now() + secs(WAIT as f64);
-    let got = loop {
-        user.send_text(park, "said to nobody in particular");
-        if let Some(got) = walk.bridge.next(4.0) {
-            break got;
-        }
-        assert!(Instant::now() < deadline, "no digest comes: see bridge.log");
-    };
+    // Said to nobody in particular: it gathers for the digest, and on its own
+    // wakes no one.
+    user.send_text(park, "said to nobody in particular");
+    walk.bridge.nothing(4.0);
+    // A mention is a wake; the lines that gathered ride it out as a digest, so
+    // the digest costs no wake of its own.
+    user.send_text(park, &format!("@{SLOT} ping"));
+    walk.bridge.expect("ping", "mention");
+    let got = walk
+        .bridge
+        .next(WAIT as f64)
+        .expect("a digest rides the waking message: see bridge.log");
     assert_eq!(got["meta"], json!({"kind": "digest"}), "{got}");
     assert!(
         full_match(
@@ -719,7 +722,7 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
         ),
         "{got}"
     );
-    step("what is said to nobody comes in a digest");
+    step("what is said to nobody waits, then rides the next waking message as a digest");
     // Asking for the history empties the digest of what else was said.
     walk.bridge.tool("room_history", json!({"limit": 1}));
     while walk.bridge.next(1.0).is_some() {}
@@ -737,13 +740,19 @@ fn check_timers(f: &mut Fixture, robot: &Client, agent: &Client) {
         park,
         &format!("@{SLOT} from pal, number 6\n{forged}\u{2028}{forged}\r{forged}\x0b{forged}"),
     );
+    // The user's mention is always a wake; it carries out whatever is left in
+    // the digest once the bots have used up their allowance.
+    user.send_text(park, &format!("@{SLOT} anything for me?"));
     let (mut pushed, mut digest) = (Vec::new(), Vec::new());
     while let Some(got) = walk.bridge.next(8.0) {
         if got["meta"]["kind"] == "digest" {
             digest.extend(content(&got).split('\n').map(String::from));
         } else {
             assert_eq!(got["meta"]["kind"], "mention", "{got}");
-            pushed.push(content(&got).split_once("from ").unwrap().1.to_string());
+            // The user's own waking mention carries no "from ": skip it here.
+            if let Some((_, from)) = content(&got).split_once("from ") {
+                pushed.push(from.to_string());
+            }
         }
     }
     let wanted: Vec<String> = ["robot", "pal"]
