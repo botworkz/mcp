@@ -6,6 +6,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Context;
 use botq_client::api::{Address, Api};
+use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 
 pub use server::{router, Botq};
@@ -36,7 +37,11 @@ pub fn run() -> anyhow::Result<()> {
         address: address()?,
         patience: Duration::from_secs(60),
     };
-    tokio::runtime::Runtime::new()?.block_on(async {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ended = runtime.block_on(async {
+        // The first process of a container only gets the signals that it handles.
+        let mut term = signal(SignalKind::terminate()).context("can't handle SIGTERM")?;
+        let mut int = signal(SignalKind::interrupt()).context("can't handle SIGINT")?;
         let listener = tokio::net::TcpListener::bind(at)
             .await
             .with_context(|| format!("can't listen on BOTQ_MCP_LISTEN={listen}"))?;
@@ -49,7 +54,15 @@ pub fn run() -> anyhow::Result<()> {
             warn!("listening on {at}: anyone who can connect can queue jobs and read their logs");
         }
         info!("[{NAME}] starting on {at}/mcp");
-        axum::serve(listener, router(Botq::new(api))).await?;
+        let name = tokio::select! {
+            served = axum::serve(listener, router(Botq::new(api))) => return Ok(served?),
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+        };
+        info!("{name}: stopping");
         Ok(())
-    })
+    });
+    // Not by dropping it, which would wait for the threads of open `wait` calls.
+    runtime.shutdown_background();
+    ended
 }
