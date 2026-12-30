@@ -336,6 +336,26 @@ fn wait_sends_progress_and_disconnects_with_the_client() {
 }
 
 #[test]
+fn stops_when_told_even_with_a_wait_open() {
+    for signal in ["-TERM", "-INT"] {
+        let mut s = Server::new(&[OPEN.into()]);
+        let open = s.call("wait", json!({"id": 7}));
+        assert_eq!(s.told(), json!({"op": "wait", "id": 7}));
+        let id = s.child.id().to_string();
+        let sent = Command::new("kill").args([signal, &id]).status();
+        assert!(sent.expect("kill runs").success());
+        // Status 0, and not killed by the signal: it was handled.
+        let ended = (0..200).find_map(|_| {
+            thread::sleep(Duration::from_millis(50));
+            s.child.try_wait().expect("a status")
+        });
+        assert_eq!(ended.and_then(|e| e.code()), Some(0), "{signal}");
+        assert_eq!(s.told(), json!("hung up"));
+        drop(open);
+    }
+}
+
+#[test]
 fn log_cuts_long_lines_unless_wide() {
     let text = "x".repeat(400);
     let log = json!({"r": "log", "lines": [{"n": 1, "text": text}], "total": 1, "found": 1, "done": true});

@@ -49,6 +49,9 @@ docker run \
   ghcr.io/botworkz/mcp/mcp-botq
 ```
 
+The server exits with status 0 on SIGTERM or SIGINT, also as the first process of a container. This
+ends open `wait` calls, but not their jobs.
+
 ## Security
 
 **The server has no authentication.** Anyone who can connect to its port can queue jobs and read the
