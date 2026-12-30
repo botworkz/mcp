@@ -4,9 +4,9 @@ mod server;
 
 use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{ensure, Context};
+use anyhow::Context;
 use botq_client::api::{Address, Api};
-use tracing::info;
+use tracing::{info, warn};
 
 pub use server::{router, Botq};
 
@@ -22,11 +22,6 @@ fn address() -> anyhow::Result<Address> {
     address.with_context(|| format!("BOTQ={said}"))
 }
 
-/// The transport for `git push`, which runs this program in place of ssh.
-pub fn door(host: &str, words: &str) -> anyhow::Result<()> {
-    Ok(botq_client::commit::door(&address()?, host, words)?)
-}
-
 pub fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new("info,rmcp=warn"))
@@ -37,11 +32,6 @@ pub fn run() -> anyhow::Result<()> {
     let at = listen
         .parse::<SocketAddr>()
         .with_context(|| format!("BOTQ_MCP_LISTEN={listen}"))?;
-    // There is no authentication, and it can read whatever its user can.
-    ensure!(
-        at.ip().is_loopback(),
-        "BOTQ_MCP_LISTEN={listen}: must be a loopback address"
-    );
     let api = Api {
         address: address()?,
         patience: Duration::from_secs(60),
@@ -54,7 +44,11 @@ pub fn run() -> anyhow::Result<()> {
             "botwork-mcp-botq {}",
             botwork_version::format_full(VERSION, botwork_version::GIT_SHA)
         );
-        info!("[{NAME}] starting on {}/mcp", listener.local_addr()?);
+        let at = listener.local_addr()?;
+        if !at.ip().is_loopback() {
+            warn!("listening on {at}: anyone who can connect can queue jobs and read their logs");
+        }
+        info!("[{NAME}] starting on {at}/mcp");
         axum::serve(listener, router(Botq::new(api))).await?;
         Ok(())
     })

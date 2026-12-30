@@ -4,9 +4,10 @@
 # - Keep VERSION at a pre-release value during development (e.g. 0.1.4-dev).
 # - To cut a release, update VERSION to MAJOR.MINOR.PATCH (no suffix) and merge to main.
 # - publish builds and pushes ghcr.io/botworkz/mcp/mcp-echo:${VERSION},
-#   mcp-github:${VERSION}, mcp-lint:${VERSION} and mcp-matrix-bridge:${VERSION}, and creates
-#   a GitHub Release for v${VERSION} with botwork-mcp-echo, botwork-mcp-github,
-#   botwork-mcp-lint, matrix-bridge and botwork-mcp-botq (which has no image) attached.
+#   mcp-botq:${VERSION}, mcp-github:${VERSION}, mcp-lint:${VERSION} and
+#   mcp-matrix-bridge:${VERSION}, and creates a GitHub Release for v${VERSION} with
+#   botwork-mcp-echo, botwork-mcp-botq, botwork-mcp-github, botwork-mcp-lint and
+#   matrix-bridge attached.
 # - On release: [published], the bump job advances VERSION to the next minor -dev
 #   and pushes back to main.
 # - If a clean VERSION sits on main for more than one push (e.g. a chore
@@ -71,8 +72,9 @@ jobs:
           publish: true
           tool: echo
         - crate: botq
-          image: false
+          image: true
           publish: true
+          tool: queue
         - crate: github
           image: true
           publish: true
@@ -163,7 +165,7 @@ jobs:
       run: |
         set -euo pipefail
         VERSION="${{ steps.version.outputs.version }}"
-        for crate in echo github lint matrix-bridge; do
+        for crate in echo botq github lint matrix-bridge; do
           binary="botwork-mcp-${crate}"
           [ "$crate" != matrix-bridge ] || binary=matrix-bridge
           install -D -m 0755 ".ci-artifacts/${binary}" ".ci-prebuilt/${crate}/${binary}"

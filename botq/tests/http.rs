@@ -1,14 +1,9 @@
-//! Tests the server over HTTP against a mock botq: a Unix socket that returns one prepared response per connection, and
-//! accepts pushes with `git receive-pack`.
+//! Tests the server over HTTP against a mock botq: a Unix socket that returns one prepared response per connection.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::Shutdown,
-    os::{
-        fd::OwnedFd,
-        unix::net::{UnixListener, UnixStream},
-    },
-    path::Path,
+    os::unix::net::{UnixListener, UnixStream},
     process::{Child, Command, Stdio},
     sync::mpsc::{channel, Receiver, Sender},
     thread,
@@ -23,9 +18,11 @@ use tempfile::TempDir;
 const SOON: Duration = Duration::from_secs(20);
 /// Instead of a response: keep the connection open and send empty lines until the client disconnects.
 const OPEN: &str = "open";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 struct Server {
-    dir: TempDir,
+    /// Deleted when the server is dropped.
+    _dir: TempDir,
     child: Child,
     url: String,
     /// The requests that the mock botq received, and `hung up` when a client disconnected from an open one.
@@ -39,7 +36,7 @@ impl Drop for Server {
     }
 }
 
-fn serve(mut s: UnixStream, repo: &Path, answers: &mut Vec<String>, tell: &Sender<Value>) {
+fn serve(mut s: UnixStream, answers: &mut Vec<String>, tell: &Sender<Value>) {
     let mut first = Vec::new();
     let mut b = [0];
     while s.read_exact(&mut b).is_ok() && b != *b"\n" {
@@ -66,40 +63,22 @@ fn serve(mut s: UnixStream, repo: &Path, answers: &mut Vec<String>, tell: &Sende
             }
             let _ = s.write_all(answer.as_bytes());
         }
-        Wanted::Push(_) => {
-            let end = |s: &UnixStream| Stdio::from(OwnedFd::from(s.try_clone().expect("an end")));
-            let mut git = Command::new("git");
-            git.arg("receive-pack").arg(repo);
-            git.stdin(end(&s)).stdout(end(&s));
-            assert!(git.status().expect("git").success());
-        }
+        Wanted::Push(_) => panic!("the server never pushes"),
     }
     let _ = s.shutdown(Shutdown::Write);
     let _ = s.read_to_end(&mut Vec::new());
-}
-
-fn git(at: &Path, args: &[&str]) -> String {
-    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    let mut git = Command::new("git");
-    let out = git.arg("-C").arg(at).args(who).args(args).output();
-    let out = out.expect("git");
-    let why = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{args:?}: {why}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 impl Server {
     /// Starts the server and a mock botq with these responses, one per connection.
     fn new(answers: &[String]) -> Self {
         let dir = TempDir::new().expect("a directory");
-        let repo = dir.path().join("pushed.git");
-        git(dir.path(), &["init", "-q", "--bare", "pushed.git"]);
         let listener = UnixListener::bind(dir.path().join("door")).expect("a socket");
         let (tell, told) = channel();
         let mut answers = answers.to_vec();
         thread::spawn(move || {
             for s in listener.incoming() {
-                serve(s.expect("a connection"), &repo, &mut answers, &tell);
+                serve(s.expect("a connection"), &mut answers, &tell);
             }
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_botwork-mcp-botq"))
@@ -119,7 +98,7 @@ impl Server {
         // Keep reading the server's log, so that it doesn't block on a full pipe.
         thread::spawn(move || said.lines().for_each(drop));
         Server {
-            dir,
+            _dir: dir,
             child,
             url,
             told,
@@ -161,18 +140,6 @@ impl Server {
     fn told(&self) -> Value {
         self.told.recv_timeout(SOON).expect("botq is told")
     }
-
-    /// Creates a checkout with one commit, and returns its path and the commit's hash.
-    fn toy(&self) -> (String, String) {
-        let toy = self.dir.path().join("toy");
-        std::fs::create_dir(&toy).expect("a directory");
-        git(&toy, &["init", "-q"]);
-        std::fs::write(toy.join("a"), "a").expect("a file");
-        git(&toy, &["add", "."]);
-        git(&toy, &["commit", "-qm", "a"]);
-        let commit = git(&toy, &["rev-parse", "HEAD"]);
-        (toy.display().to_string(), commit)
-    }
 }
 
 fn info(r: &str, state: &str, more: Value) -> String {
@@ -210,58 +177,100 @@ fn rejects_other_hosts_and_web_pages() {
 }
 
 #[test]
-fn only_listens_on_loopback() {
-    let mut botq = Command::new(env!("CARGO_BIN_EXE_botwork-mcp-botq"));
-    botq.env("BOTQ", "/none")
-        .env("BOTQ_MCP_LISTEN", "0.0.0.0:0");
-    let out = botq.output().expect("it runs");
-    assert!(!out.status.success());
-    let why = String::from_utf8_lossy(&out.stderr);
-    assert!(why.contains("must be a loopback address"), "{why}");
+fn warns_if_the_address_is_not_loopback() {
+    for (listen, warns) in [("127.0.0.1:0", false), ("0.0.0.0:0", true)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_botwork-mcp-botq"))
+            .env("BOTQ", "/none")
+            .env("BOTQ_MCP_LISTEN", listen)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("it starts");
+        let log = BufReader::new(child.stdout.take().expect("its stdout"));
+        let mut log = log.lines().map(|l| l.expect("a line"));
+        let mut before = Vec::new();
+        for line in log.by_ref() {
+            if line.contains("starting on ") {
+                break;
+            }
+            before.push(line);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let warned = before.iter().any(|l| l.contains("anyone who can connect"));
+        assert_eq!(warned, warns, "{listen}: {before:?}");
+    }
 }
 
 #[test]
-fn queue_pushes_the_commit() {
+fn queue_returns_the_job_and_the_commit() {
     let s = Server::new(&[queued()]);
-    let (toy, commit) = s.toy();
-    std::fs::write(Path::new(&toy).join("a"), "b").expect("a file");
-    let (said, bad) = s.said("queue", json!({"checkout": toy, "job": "test"}));
+    let (said, bad) = s.said(
+        "queue",
+        json!({"repo": "toy", "commit": COMMIT, "job": "test"}),
+    );
     assert!(!bad, "{said}");
     assert!(
         said.starts_with("accepted: job 7 test in rust: queued"),
         "{said}"
     );
     assert!(
-        said.contains("1 files here aren't as in the last commit"),
+        said.contains(&format!("Repository toy, commit {COMMIT}")),
         "{said}"
     );
     let asked = s.told();
     assert_eq!(asked["op"], "queue");
-    assert_eq!(asked["source"], json!({"repo": "toy", "commit": commit}));
+    assert_eq!(asked["source"], json!({"repo": "toy", "commit": COMMIT}));
     assert_eq!(asked["job"], json!("test"), "{asked}");
-    let pushed = s.dir.path().join("pushed.git");
-    assert_eq!(git(&pushed, &["cat-file", "-t", &commit]), "commit");
+}
+
+#[test]
+fn queue_runs_a_job_definition_without_a_commit() {
+    let s = Server::new(&[queued()]);
+    let whole = json!({"where": "rust", "run": ["true"]});
+    let (said, bad) = s.said("queue", json!({"whole": whole}));
+    assert!(!bad && !said.contains("commit"), "{said}");
+    assert_eq!(s.told()["source"], Value::Null);
 }
 
 #[test]
 fn queue_returns_why_a_job_was_refused() {
     let no = json!({"r": "error", "message": "botq.yaml has no job \u{1b}[31mtset"});
     let s = Server::new(&[format!("{no}\n")]);
-    let (toy, _) = s.toy();
-    let (said, bad) = s.said("queue", json!({"checkout": toy, "job": "tset"}));
+    let (said, bad) = s.said(
+        "queue",
+        json!({"repo": "toy", "commit": COMMIT, "job": "tset"}),
+    );
     assert!(bad);
     assert_eq!(said, "refused: botq.yaml has no job tset");
     // These are rejected before anything is sent to botq.
     let whole = json!({"where": "rust", "run": ["true"]});
     for (wrong, why) in [
         (
-            json!({"checkout": "toy", "job": "test"}),
-            "must be an absolute path",
+            json!({"job": "test"}),
+            "`repo` and `commit` are both required",
         ),
-        (json!({"job": "test"}), "checkout: required"),
-        (json!({"checkout": toy}), "either `job` or `whole`"),
         (
-            json!({"checkout": toy, "job": "test", "whole": whole}),
+            json!({"job": "test", "repo": "toy"}),
+            "`repo` and `commit` are both required",
+        ),
+        (
+            json!({"whole": whole, "commit": COMMIT}),
+            "`repo` and `commit` are both required",
+        ),
+        (
+            json!({"repo": "toy", "commit": "HEAD", "job": "test"}),
+            "the full 40-digit hash",
+        ),
+        (
+            json!({"repo": "toy", "commit": &COMMIT[..8], "job": "test"}),
+            "the full 40-digit hash",
+        ),
+        (
+            json!({"repo": "toy", "commit": COMMIT}),
+            "either `job` or `whole`",
+        ),
+        (
+            json!({"repo": "toy", "commit": COMMIT, "job": "test", "whole": whole}),
             "either `job` or `whole`",
         ),
         (
@@ -269,8 +278,8 @@ fn queue_returns_why_a_job_was_refused() {
             "unknown field `runs`",
         ),
         (
-            json!({"checkout": toy, "job": "test", "commit": "--all"}),
-            "has no --all",
+            json!({"checkout": "/toy", "job": "test"}),
+            "unknown field `checkout`",
         ),
     ] {
         let (said, bad) = s.said("queue", wrong);

@@ -1,5 +1,4 @@
 use std::{
-    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -7,13 +6,12 @@ use std::{
 use axum::Router;
 use botq_client::{
     api::{fresh, Api, Fault, Stop},
-    commit::Checkout,
     show,
 };
 use botq_contract::{
     door::{plain, Answer, Ask, Queue, LOG_LINES},
     job::{Job, Which, JOB_MOST},
-    protocol::{JobInfo, State},
+    protocol::{JobInfo, Source, State},
     JobId,
 };
 use rmcp::{
@@ -55,13 +53,11 @@ struct QueueInput {
     job: Option<String>,
     /// Instead of `job`: a job definition, in the same format as a job in botq.yaml
     whole: Option<serde_json::Map<String, serde_json::Value>>,
-    /// The absolute path of the git checkout to push the commit from. Uncommitted changes are not included. Required,
-    /// unless `whole` is used for a job that needs no files
-    checkout: Option<PathBuf>,
-    /// The commit to use, as a hash or any other git revision. Default: HEAD
-    commit: Option<String>,
-    /// The name of the repository in botq. Default: the name of the checkout's directory
+    /// The name of the repository in botq, as printed by `botq push`. Required with `job`
     repo: Option<String>,
+    /// The full 40-digit hash of the commit to use, as printed by `botq push`. Branch names, HEAD and short hashes are not
+    /// accepted. Required with `job`
+    commit: Option<String>,
     /// A short description of the job. Visible to all botq clients
     name: Option<String>,
     /// The issue that the job is for. Visible to all botq clients
@@ -156,21 +152,27 @@ fn enqueue(api: &Api, i: QueueInput) -> Said {
         }
         _ => return Err("either `job` or `whole` is required, and not both".into()),
     };
-    let mut hints = Vec::new();
-    let source = match i.checkout {
-        // A relative path would be relative to the server's directory, not the caller's.
-        Some(dir) if !dir.is_absolute() => return Err("checkout: must be an absolute path".into()),
-        Some(dir) => {
-            let rev = i.commit.as_deref().unwrap_or("HEAD");
-            let (source, without) = Checkout::of(&dir)?.send(&api.address, rev, i.repo)?;
-            hints.extend(without);
-            Some(source)
+    let source = match (i.repo, i.commit) {
+        (Some(repo), Some(commit)) => {
+            if commit.len() != 40
+                || !commit
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(
+                    "commit: must be the full 40-digit hash, as printed by `botq push`".into(),
+                );
+            }
+            Some(Source { commit, repo })
         }
-        None if needs || i.commit.is_some() || i.repo.is_some() => {
-            return Err("checkout: required, to push the commit from".into())
+        (None, None) if !needs => None,
+        _ => {
+            return Err("`repo` and `commit` are both required: run `botq push` to get them".into())
         }
-        None => None,
     };
+    let of = source
+        .as_ref()
+        .map(|s| format!("\nRepository {}, commit {}", plain(&s.repo), s.commit));
     let request = i.request.map_or_else(fresh, Ok)?;
     let asked = api.queue(Queue {
         source,
@@ -182,9 +184,9 @@ fn enqueue(api: &Api, i: QueueInput) -> Said {
     match asked {
         Ok(Answer::Queued(j)) => {
             let mut said = format!("accepted: job {}", show::job(&j, now()));
-            hints.extend(j.note);
-            for hint in hints {
-                said.push_str(&format!("\n{}", plain(&hint)));
+            said.extend(of);
+            if let Some(note) = &j.note {
+                said.push_str(&format!("\n{}", plain(note)));
             }
             Ok(format!("{said}\nCall `wait` with id {} to get the result when it finishes.", j.id))
         }
@@ -289,9 +291,10 @@ impl Botq {
 
     #[tool(
         name = "queue",
-        description = "Queue a job on botq, such as a build or a test from the commit's botq.yaml. Returns immediately with the job's \
-                       number, or the reason it was refused. Then call `wait` to get the result. If this call is interrupted, \
-                       the job may still have been queued: check `list` before you queue it again.",
+        description = "Queue a job on botq, such as a build or a test from the commit's botq.yaml. First push the commit with the shell \
+                       command `botq push`, which prints the repository's name and the commit's hash. Returns immediately with \
+                       the job's number, or the reason it was refused. Then call `wait` to get the result. If this call is \
+                       interrupted, the job may still have been queued: check `list` before you queue it again.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -379,8 +382,9 @@ impl ServerHandler for Botq {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(NAME, VERSION))
             .with_instructions(
-                "botq runs builds and tests as jobs. Commit your changes, call `queue`, then call `wait` with the job's number. \
-                 `wait` returns when the job finishes, so there is no need to poll.",
+                "botq runs builds and tests as jobs. Commit your changes, run `botq push` in the shell, call `queue` with the \
+                 repository and the commit that it printed, then call `wait` with the job's number. `wait` returns when the job \
+                 finishes, so there is no need to poll.",
             )
     }
 }
