@@ -9,8 +9,9 @@ of an MCP client that takes channel pushes. Its binary is `matrix-bridge`.
   notifications on the client's channel (`bridge.channel` in the config,
   sent as `notifications/<channel>`): `mention`, `direct`, `conversation`,
   `reaction`, `thread`, `reply`, `invite`, and a `digest` of the rest every
-  so often. With no
-  channel set, nothing is pushed and only the tools answer;
+  so often. A full digest leaves out notices first, then other accounts'
+  lines, and never a human's; its last line says how many were left out. With
+  no channel set, nothing is pushed and only the tools answer;
 - gives the session the tools `reply`, `post_image`, `react`,
   `room_history` and `rooms`;
 - posts an automatic "busy" note when a mention goes unanswered;
@@ -45,17 +46,23 @@ be of that chat if the bridge knows it. The session's own reaction is in
 
 A thread is a conversation of those in it. The account is in a thread when
 it posted its first message or posted in it, or from when it is named in it
-(an @mention; not @room). What is said in a thread it is in is pushed as a
-`thread`, with the thread's first message in `thread_root` and whose it is
-and the start of it in `thread_of`; what is said in a thread it isn't in
+(an @mention; not @room). In a thread it is in, a message is pushed as a
+`thread` when it answers one of the account's own messages or is the user's
+own line (one that names the account is a `mention`, as anywhere), with the
+thread's first message in `thread_root` and whose it is and the start of it
+in `thread_of`. Anything else, like what is said in a thread it isn't in,
 goes to the digest, even where a conversation is going on in the room, and
-nothing said in a thread starts or keeps up one in the room. The first time
-it is named in a thread, the mention ends with what was said in it before:
-its first message and its last `bridge.thread_context` replies (5;
-`MATRIX_BRIDGE_THREAD_CONTEXT`), a line each, fetched from the homeserver
-within a few seconds or left out. Lines of a digest or `room_history` of a
-message in a thread show the thread after the sender: `<@ann> ↳$Kx3fQ9aB
-hi`. A reply (`m.in_reply_to`) outside a thread to one of the account's own
+nothing said in a thread starts or keeps up one in the room. A thread the
+account began is no different: a reply in it wakes the account as an answer to
+one of its own messages, not for being there. So name whom you want an answer
+from: a question in a thread that names no one waits for the digest. The first
+time it is named in a thread, the mention ends with what was said in it
+before: its first message and its last `bridge.thread_context`
+replies (5; `MATRIX_BRIDGE_THREAD_CONTEXT`), a line each, fetched from the
+homeserver within a few seconds or left out. Lines of a digest or
+`room_history` of a message in a thread show the thread after the sender:
+`<@ann> ↳$Kx3fQ9aB hi`. A reply (`m.in_reply_to`) outside a thread to one of
+the account's own
 messages is pushed as a `reply`, with that message in `in_reply_to` and
 `in_reply_to_of`, and is part of a conversation as a mention is.
 
@@ -72,8 +79,9 @@ points to the post: "↳ in a thread: " and the start of its first line, with
 a matrix.to link to it. Matrix has no "also send to channel" of its own, so
 the line is a message of its own. It mentions nobody, since the post names
 whoever it names, and it carries `<bridge.mark>.thread` (`root`, `event`).
-A bridge whose account is in that thread had the post itself, and keeps the
-line for the digest; for any other it is a line of the room like any other.
+A bridge whose account is in that thread had the post itself, so it drops the
+line, keeping it in its history alone; for any other it is a line of the room
+like any other.
 
 `matrix-bridge log` keeps its place likewise, so the log has what was said
 while it was off.
@@ -176,8 +184,9 @@ and a list of the bots it hears, from a `[roles.NAME]` table. The list can
 also come from `$MATRIX_BRIDGE_BOTS` alone, without a table; a role that has
 neither is said to be unknown on stderr, and the session runs without one.
 A role's `announce` (or `$MATRIX_BRIDGE_ANNOUNCE`) names notifier accounts:
-their messages are pushed only when they @-name the account, and go to the
-digest otherwise.
+their messages are pushed only when they @-name the account. A notice that
+@-names someone else in the room is dropped, and stays in the history alone.
+Anything else goes to the digest.
 
 What the bridge takes in has limits: an image or file larger than
 `bridge.max_media` (20 MiB) is not fetched, and a text pushed into the session

@@ -185,6 +185,11 @@ impl Event {
             "m.room.member" => Some(State::Member(Member {
                 user: self.state_key.clone()?,
                 direct: self.content.get("is_direct").is_some_and(truthy),
+                membership: self
+                    .content
+                    .get("membership")
+                    .and_then(Value::as_str)
+                    .map(String::from),
             })),
             // The room's state says it, and so does a message that is.
             "m.room.encryption" | "m.room.encrypted" => Some(State::Encrypted),
@@ -205,6 +210,8 @@ pub struct Member {
     /// Whose membership it is.
     pub user: String,
     pub direct: bool,
+    /// "join", "leave", "invite", "ban"…, if the event says.
+    pub membership: Option<String>,
 }
 
 pub fn truthy(value: &Value) -> bool {

@@ -126,11 +126,14 @@ Events arrive as <channel source="matrix" kind="..." chat_id="..." ...>:
   and reply if it's addressed to you or needs your input.
 - kind="reaction": someone reacted to your message, or in a direct chat or a
   conversation you're in.
-- kind="thread": a reply in a thread you're in (you started it, wrote in it,
-  or were mentioned in it). The event's thread_root is the thread: answer in
-  it with `reply`'s `thread`, so the room isn't pulled in. The first time
-  you're mentioned in a thread, the event ends with what was said in it
-  before; `room_history` with `thread` gives all of it.
+- kind="thread": in a thread you're in (you started it, wrote in it, or were
+  mentioned in it), a message that answers one of your own or is {user}'s; one
+  that names you comes as "mention". A thread you began is no different; the
+  rest of it comes with the digest, so name whom you want an answer from. The
+  event's thread_root is the thread: answer in it with `reply`'s `thread`, so
+  the room isn't pulled in. The first time you're mentioned in a thread, the
+  event ends with what was said in it before; `room_history` with `thread`
+  gives all of it.
 - kind="reply": someone answered one of your messages (in_reply_to).
 - kind="invite": {user} or admin brought you into a room. Use it for what it
   was made for; keep its contents out of other rooms.
@@ -167,9 +170,9 @@ the event gives the path.
 # table nor MATRIX_BRIDGE_BOTS is said to be unknown on stderr, and is none.
 #
 # `announce` names notifier accounts (a forge's "patch opened" bot, say): their
-# messages are pushed only when they @-name you, and go to the digest otherwise,
-# so a stream of notices doesn't wake you. An account in both `bots` and
-# `announce` is a notifier.
+# messages are pushed only when they @-name you. A notice that @-names someone
+# else in the room is dropped, and stays in the history alone. Anything else
+# goes to the digest. An account in both `bots` and `announce` is a notifier.
 [roles.admin]
 bots = ["notifier"]
 announce = ["notifier"]
