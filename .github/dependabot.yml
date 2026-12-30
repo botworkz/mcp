@@ -86,6 +86,15 @@ updates:
   - docker
 
 - package-ecosystem: docker
+  directory: "/botq"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 10
+  labels:
+  - dependencies
+  - docker
+
+- package-ecosystem: docker
   directory: "/github"
   schedule:
     interval: weekly

@@ -182,9 +182,11 @@ jobs:
       if: inputs.image
       run: |
         set -euo pipefail
-        # matrix-bridge's image listens on loopback alone if it isn't told otherwise.
+        # The matrix-bridge and botq images only listen on loopback by default. botq
+        # also needs an address for its API, but nothing connects to it in this test.
         cid="$(docker run -d --rm -p 18000:8000 \
-          -e MATRIX_BRIDGE_LISTEN=0.0.0.0:8000 "botwork/$SERVICE:ci")"
+          -e MATRIX_BRIDGE_LISTEN=0.0.0.0:8000 \
+          -e BOTQ_MCP_LISTEN=0.0.0.0:8000 -e BOTQ=127.0.0.1:7447 "botwork/$SERVICE:ci")"
         echo "cid=$cid" >> "$GITHUB_ENV"
 
         ready=false
@@ -238,9 +240,9 @@ jobs:
           "$base")"
         echo "initialize raw response:"
         echo "$body"
-        # github and lint have no sessions: each request stands alone.
+        # botq, github and lint have no sessions: each request stands alone.
         sid="$(sed -n 's/^mcp-session-id: *//Ip' "$hdrs" | tr -d '\r')"
-        if [ -z "$sid" ] && [ "$CRATE" != github ] && [ "$CRATE" != lint ]; then
+        if [ -z "$sid" ] && [ "$CRATE" != botq ] && [ "$CRATE" != github ] && [ "$CRATE" != lint ]; then
           echo "::error::initialize returned no mcp-session-id"
           docker logs "$cid" || true
           exit 1
