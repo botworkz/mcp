@@ -55,7 +55,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded runs on a branch or PR, but let a run on main finish: a
+  # push to main while its publish/release run is in flight must not cancel it
+  # (landing #111 cancelled #110's run).
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   rust:
