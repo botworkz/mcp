@@ -10,6 +10,7 @@ use crate::{
     caller,
     error::GithubError,
     log::Tail,
+    masks::{Mask, Masks},
     pagination::{apply_cursor, next_cursor},
     pick::pick_of,
     retry::{retry_delay, Patience},
@@ -32,11 +33,14 @@ pub struct Client {
     http: reqwest::Client,
     /// Goes where it is sent and no further, with nothing of its own.
     plain: reqwest::Client,
-    /// For what changes something: it goes to the repository that was named, or nowhere.
-    writes: reqwest::Client,
+    /// For requests that change something, and for all requests of a caller with a mask. It follows
+    /// no redirect, so a request goes to the repository that was named or fails.
+    stays: reqwest::Client,
     base_url: Url,
     auth: Auth,
     shared: bool,
+    /// What each caller may read. Without it, all of them have what the server has.
+    pub(crate) masks: Option<Masks>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +57,7 @@ impl Client {
     /// that one has to have it.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let shared = caller::shared(&var)?;
+        let masks = Masks::from_vars(shared, &var)?;
         let auth = Auth::from_vars(shared, &var)?;
         let base = var("GITHUB_API_BASE").unwrap_or_else(|| "https://api.github.com".to_string());
         let timeout_secs = var("GITHUB_REQUEST_TIMEOUT_SECS")
@@ -78,7 +83,7 @@ impl Client {
                 .tls_built_in_native_certs(true)
         };
         let http = builder().default_headers(default_headers.clone()).build()?;
-        let writes = builder()
+        let stays = builder()
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -89,10 +94,11 @@ impl Client {
         Ok(Self {
             http,
             plain,
-            writes,
+            stays,
             base_url: Url::parse(&base)?,
             auth,
             shared,
+            masks,
         })
     }
 
@@ -107,10 +113,24 @@ impl Client {
     }
 
     /// Before every call, a log's too.
-    fn check(&self, call: &Call) -> Result<(), GithubError> {
-        match self.shared {
-            true => caller::check(call),
-            false => Ok(()),
+    fn check(&self, call: &Call, url: &Url) -> Result<(), GithubError> {
+        if self.shared {
+            caller::check(call)?;
+        }
+        let Some(mask) = self.mask()? else {
+            return Ok(());
+        };
+        mask.allows(call, url).map_err(|why| {
+            tracing::warn!("[mcp-github] refused {}: {why}", caller::said(call));
+            GithubError::Refused(why)
+        })
+    }
+
+    /// The mask of who is calling, if they have one.
+    fn mask(&self) -> Result<Option<&Mask>, GithubError> {
+        match &self.masks {
+            Some(masks) => masks.of(&caller::name()?),
+            None => Ok(None),
         }
     }
 
@@ -154,8 +174,9 @@ impl Client {
     /// error and not logged.
     async fn stored(&self, call: Call) -> Result<(reqwest::Response, Option<Url>), GithubError> {
         let hidden = |e: reqwest::Error| GithubError::Http(e.without_url());
-        self.check(&call)?;
-        let mut request = self.plain.get(call.url(&self.base_url)?);
+        let url = call.url(&self.base_url)?;
+        self.check(&call, &url)?;
+        let mut request = self.plain.get(url);
         if let Some(token) = self.auth.token() {
             request = request.bearer_auth(token.expose_secret());
         }
@@ -188,6 +209,9 @@ impl Client {
     /// Whose login it has, for the log.
     pub(crate) fn login(&self) -> &'static str {
         match (self.shared, self.auth.token()) {
+            (true, _) if self.masks.is_some() => {
+                "with a login that its callers share, by their masks"
+            }
             (true, _) => "with a login that its callers share",
             (false, Some(_)) => "with a login, for whoever reaches it",
             (false, None) => "without a login",
@@ -230,7 +254,6 @@ impl Client {
     }
 
     pub async fn send(&self, call: Call) -> Result<ResponsePayload, GithubError> {
-        self.check(&call)?;
         let mut url = call.url(&self.base_url)?;
         let method = Method::from_bytes(call.route.method.as_bytes())
             .map_err(|e| GithubError::Input(e.to_string()))?;
@@ -239,9 +262,12 @@ impl Client {
         } else if !call.query.is_empty() {
             url.query_pairs_mut().extend_pairs(&call.query);
         }
+        self.check(&call, &url)?;
 
         let reads = call.reads();
-        let http = if reads { &self.http } else { &self.writes };
+        // With a mask, a redirect could lead to a repository that isn't listed.
+        let stays = !reads || self.mask()?.is_some();
+        let http = if stays { &self.stays } else { &self.http };
 
         let mut patience = Patience::default();
         loop {
@@ -503,6 +529,72 @@ mod tests {
         let client = client(&mock.uri());
         let err = client.send(USER.call(&[])).await;
         assert!(matches!(err, Err(GithubError::RateLimited(0))), "{err:?}");
+    }
+
+    /// This is checked in the client, so it holds for any tool.
+    #[tokio::test]
+    async fn a_mask_lets_nothing_be_written() {
+        let mock = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data": {}}"#))
+            .mount(&mock)
+            .await;
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("masks");
+        let masks = "{masks: {a: {repos: [o/r]}}, callers: {alice: a}}";
+        std::fs::write(&file, masks).expect("file");
+        let client = with_vars(&[
+            ("GITHUB_API_BASE", &mock.uri()),
+            ("GITHUB_SHARED", "true"),
+            ("GITHUB_TOKEN", "test-token"),
+            ("GITHUB_MASKS", file.to_str().expect("path")),
+        ]);
+        let (alice, bob) = (called_by("alice"), called_by("bob"));
+
+        // The ones that a shared server allows.
+        for (method, path) in [
+            ("POST", "/repos/{}/{}/issues"),
+            ("PATCH", "/repos/{}/{}/pulls/{}"),
+            ("DELETE", "/repos/{}/{}/issues/{}/assignees"),
+        ] {
+            let values: &[&(dyn std::fmt::Display + Sync)] = &[&"o", &"r", &"5"];
+            let call = Route { method, path }.call(&values[..path.matches("{}").count()]);
+            let err = caller::called(&alice, "a_tool", client.send(call)).await;
+            let text = err.expect_err(path).to_string();
+            assert_eq!(text, "refused: this caller can only read", "{path}");
+        }
+        for (who, repo, query) in [
+            (&alice, "r", "mutation {}"),
+            (&alice, "r", "{}"),
+            (&alice, "s", "query {}"),
+            (&bob, "r", "query {}"),
+        ] {
+            let ask = client.graphql(("o", repo, 5), query, json!({}));
+            let err = caller::called(who, "a_tool", ask).await;
+            assert!(
+                matches!(err, Err(GithubError::Refused(_))),
+                "{repo} {query}"
+            );
+        }
+        let user = client.send(USER.call(&[]));
+        assert!(caller::called(&alice, "a_tool", user).await.is_err());
+        assert!(mock.received_requests().await.expect("requests").is_empty());
+
+        let ask = client.graphql(("o", "r", 5), "query {}", json!({}));
+        caller::called(&alice, "a_tool", ask)
+            .await
+            .expect("a query");
+        let tags = client.send(TAGS.call(&[&"O", &"R"]));
+        caller::called(&alice, "a_tool", tags).await.expect("tags");
+    }
+
+    /// A request with this caller's name.
+    fn called_by(name: &str) -> rmcp::model::Extensions {
+        let request = http::Request::builder().header(caller::CALLER_HEADER, name);
+        let (parts, ()) = request.body(()).expect("request").into_parts();
+        let mut extensions = rmcp::model::Extensions::new();
+        extensions.insert(parts);
+        extensions
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ struct Caller {
 
 const NO_NAME: &str = "the call has no caller's name";
 
-fn name_in(request: &Extensions) -> Result<String, &'static str> {
+pub(crate) fn name_in(request: &Extensions) -> Result<String, &'static str> {
     let parts = request.get::<http::request::Parts>().ok_or(NO_NAME)?;
     let mut all = parts.headers.get_all(CALLER_HEADER).iter();
     let name = all.next().filter(|name| !name.is_empty()).ok_or(NO_NAME)?;
@@ -50,6 +50,12 @@ pub async fn called<F: Future>(request: &Extensions, tool: &str, run: F) -> F::O
         tool: tool.to_string(),
     };
     CALLER.scope(caller, run).await
+}
+
+/// Who called, on a shared server.
+pub(crate) fn name() -> Result<String, GithubError> {
+    let name = CALLER.try_with(|c| c.name.clone());
+    name.unwrap_or(Err(NO_NAME)).map_err(GithubError::Refused)
 }
 
 pub(crate) fn shared(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<bool> {

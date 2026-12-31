@@ -6,7 +6,7 @@ at `/mcp`.
 - Env vars: `GITHUB_TOKEN`, or `GITHUB_TOKEN_FILE` with a file that has it,
   `GITHUB_API_BASE`, `GITHUB_REQUEST_TIMEOUT_SECS`,
   `GITHUB_MCP_LISTEN` (`127.0.0.1:8000`; the image sets `0.0.0.0:8000`),
-  `GITHUB_SHARED`, `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` (below)
+  `GITHUB_SHARED`, `GITHUB_MASKS`, `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` (below)
 
 **Whoever reaches its port has all that the login can do**, unless it is shared (below): it asks
 nobody who they are. The image listens on every address, so publish the port to this machine
@@ -33,6 +33,33 @@ A tool can ask only for the calls that its file names, each a method and a path 
 API: what a caller says fills in a segment of it, and never makes another address.
 
 With `GITHUB_SHARED=true` several callers can share the server and its login, which it then has
-to have. A proxy before it names each in the header `x-caller`, with `a-z`, `0-9` and `-` alone.
-A call without such a name is refused, and the log says who changed what. Nobody can then merge,
-approve a pull request, or change files and branches.
+to have. A proxy before it names each in the header `x-caller`, with `a-z`, `0-9` and `-` alone. It
+has to replace what a caller sends in that header, and be the only way to the server: then a caller
+can't choose its own name. A call without such a name is refused, and the log says who changed what.
+Nobody can then merge, approve a pull request, or change files and branches.
+
+### Masks
+
+On a shared server `GITHUB_MASKS` can name a YAML file that says what each caller may read. It has
+masks, each with a name, and the callers with the name of their mask:
+
+```yaml
+masks:
+  look:
+    repos: ["envoyproxy/*", "botworkz/mcp"]
+    tools: [list_issues, issue_read]
+callers:
+  alice: look
+  bob: unmasked
+default: look
+```
+
+- A mask only takes away. A caller with one sees just its tools, and can only read, from the
+  repositories in it. No mask can have a tool that writes, searches, or shows security advisories and
+  alerts. `src/masks.rs` lists the ones it can have, and without `tools` it has all of those.
+- The client checks every request too, so it holds whichever tool sends it.
+- `default` is the mask of every caller who isn't in `callers`. Without it they can do nothing.
+- A caller who is to have every tool is `unmasked`. With `default: unmasked` that is everybody but the
+  callers who are named, so a misspelt name in the file quietly gives every tool.
+- The file is read when the server starts. It doesn't start with a mask, tool or name that it
+  doesn't know. The first line of its log says that it has masks.
