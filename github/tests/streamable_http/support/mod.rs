@@ -11,7 +11,7 @@ use std::{
 };
 
 use botwork_mcp_github::{
-    caller::settled, init_logging, route::Route, serve_with_listener, GithubServer,
+    caller::settled, init_logging, masks::TOOLS, route::Route, serve_with_listener, GithubServer,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use serde_json::{json, Value};
@@ -183,6 +183,29 @@ impl Respond for Answer {
     }
 }
 
+/// A file with masks and callers, while this is kept.
+pub struct Masks(tempfile::NamedTempFile);
+
+impl Masks {
+    pub fn with(masks: &str) -> Self {
+        let file = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(file.path(), masks).expect("masks");
+        Self(file)
+    }
+
+    pub fn path(&self) -> &str {
+        self.0.path().to_str().expect("path")
+    }
+
+    pub fn vars(&self) -> [(&str, &str); 3] {
+        [
+            ("GITHUB_SHARED", "true"),
+            ("GITHUB_TOKEN", TOKEN),
+            ("GITHUB_MASKS", self.path()),
+        ]
+    }
+}
+
 /// The stand-in, and a server whose GitHub it is.
 pub struct Github {
     mock: MockServer,
@@ -201,6 +224,15 @@ impl Github {
 
     /// `true` as GITHUB_SHARED: a server that several share.
     pub async fn shared(shared: &str) -> Self {
+        Self::by(&[("GITHUB_TOKEN", TOKEN), ("GITHUB_SHARED", shared)]).await
+    }
+
+    /// A shared server with these masks and callers.
+    pub async fn masked(masks: &str) -> Self {
+        Self::by(&Masks::with(masks).vars()).await
+    }
+
+    async fn by(vars: &[(&str, &str)]) -> Self {
         init_logging();
         let mock = MockServer::start().await;
         let answer = Arc::new(StdMutex::new(None));
@@ -208,14 +240,14 @@ impl Github {
             .respond_with(Answer(answer.clone()))
             .mount(&mock)
             .await;
-        let server = server(&[
-            ("GITHUB_TOKEN", TOKEN),
-            ("GITHUB_API_BASE", &mock.uri()),
-            ("GITHUB_SHARED", shared),
+        let base = mock.uri();
+        let mut all = vars.to_vec();
+        all.extend([
+            ("GITHUB_API_BASE", base.as_str()),
             ("MCP_ALLOWED_HOSTS", "github.example, other.example:8000"),
             ("MCP_ALLOWED_ORIGINS", "https://app.example:443"),
         ]);
-        let server = server.expect("server");
+        let server = server(&all).expect("server");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
@@ -280,13 +312,20 @@ impl Github {
         request.send().await.expect("answer").status().as_u16()
     }
 
-    async fn ask(&self, method: &str, params: Value) -> Value {
+    /// The answer to a message as JSON-RPC has it, an error too.
+    pub async fn said(&self, method: &str, params: Value) -> Value {
         let message = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let text = self.post(&message).await.text().await.expect("text");
         text.lines()
             .filter_map(|line| serde_json::from_str(line.trim_start_matches("data:")).ok())
-            .find_map(|answer: Value| answer.get("result").cloned())
-            .unwrap_or_else(|| panic!("no result: {text}"))
+            .find(|answer: &Value| answer.get("result").or(answer.get("error")).is_some())
+            .unwrap_or_else(|| panic!("no answer: {text}"))
+    }
+
+    async fn ask(&self, method: &str, params: Value) -> Value {
+        let mut answer = self.said(method, params).await;
+        assert!(answer.get("result").is_some(), "no result: {answer}");
+        answer["result"].take()
     }
 
     /// What each tool says that it is for.
@@ -404,6 +443,61 @@ pub async fn makes_only_calls_that_github_has(
                     .all(|(r, a)| r.starts_with('{') || *r == a)
         });
         assert!(used, "no sample uses {route:?}");
+    }
+    github.stop().await;
+    only_reads(samples).await;
+}
+
+/// Runs the same samples for callers with a mask. The tools that a mask can't have ask GitHub
+/// nothing, and the others send only requests that read. If the repository is not in the mask, none
+/// of them ask anything.
+async fn only_reads(samples: &[(&str, Value)]) {
+    let mut github = Github::masked(
+        r#"
+        masks:
+          named: {repos: [x/y, O/R]}
+          owned: {repos: ["x/*", "O/*"]}
+          other: {repos: [o/r2, o2/r, "o2/*"]}
+        callers: {named: named, owned: owned, other: other}
+        "#,
+    )
+    .await;
+    for (caller, listed) in [("named", true), ("owned", true), ("other", false)] {
+        github.called_by(&[caller]);
+        for (name, arguments) in samples {
+            let call = json!({"name": name, "arguments": arguments});
+            let said = github.said("tools/call", call).await;
+            let asked = github.asked().await;
+            for (request, body) in &asked {
+                let query = body["query"]
+                    .as_str()
+                    .is_some_and(|q| q.starts_with("query"));
+                assert!(
+                    request.starts_with("GET /repos/o/r") || request == "POST /graphql" && query,
+                    "{name}: {request}"
+                );
+            }
+            if !TOOLS.contains(name) {
+                assert!(said.get("error").is_some(), "{name} is a tool: {said}");
+                assert_eq!(asked, [], "{name}");
+            } else if !listed {
+                let text = said["result"]["content"][0]["text"].as_str().expect("text");
+                assert!(
+                    text.starts_with("refused: this caller can't read"),
+                    "{name}: {text}"
+                );
+                assert_eq!(asked, [], "{name}");
+            } else if arguments["method"] == "get_sub_issues"
+                || *name == "compare_commits"
+                    && arguments["head"].as_str().is_some_and(|h| h.contains(':'))
+            {
+                assert_eq!(said["result"]["isError"], json!(true), "{name}: {said}");
+                assert_eq!(asked, [], "{name}");
+            } else {
+                assert_ne!(said["result"]["isError"], json!(true), "{name}: {said}");
+                assert!(!asked.is_empty(), "{name}");
+            }
+        }
     }
     github.stop().await;
 }

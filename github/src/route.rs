@@ -153,6 +153,11 @@ impl Call {
             || self.route.path == "/graphql" && query.is_some_and(|q| q.starts_with("query"))
     }
 
+    /// Whether a value after the repository's has a colon in it.
+    pub(crate) fn has_colon(&self) -> bool {
+        self.values.iter().skip(2).any(|v| v.contains(':'))
+    }
+
     /// Those of its values that are numbers: an issue's, a run's.
     pub(crate) fn numbers(&self) -> impl Iterator<Item = &str> {
         let number = |v: &&str| v.bytes().all(|b| b.is_ascii_digit());

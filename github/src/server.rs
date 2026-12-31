@@ -4,13 +4,15 @@ use futures_util::FutureExt;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext},
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+        CacheScope, CallToolRequestParams, CallToolResponse, Extensions, Implementation,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+        Tool,
     },
     service::RequestContext,
     tool_handler, ErrorData, RoleServer, ServerHandler,
 };
 
-use crate::{caller, client::Client, transport::Allowed};
+use crate::{caller, client::Client, masks::Mask, transport::Allowed};
 
 pub const NAME: &str = "mcp-github";
 
@@ -42,16 +44,58 @@ impl GithubServer {
             client: Client::from_vars(var)?,
         })
     }
+
+    /// The mask of who asks, if they have one. Who isn't in the file has the default, or nothing.
+    fn mask(&self, request: &Extensions) -> Result<Option<&Mask>, ErrorData> {
+        let Some(masks) = &self.client.masks else {
+            return Ok(None);
+        };
+        let refused = |why: String| ErrorData::invalid_request(why, None);
+        let caller = caller::name_in(request).map_err(|why| refused(format!("refused: {why}")))?;
+        masks.of(&caller).map_err(|e| refused(e.to_string()))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for GithubServer {
+    /// As rmcp's own, but for the mask.
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        rmcp::handler::server::common::reject_cursor(request.as_ref())?;
+        let mask = self.mask(&context.extensions)?;
+        let has = |tool: &Tool| mask.is_none_or(|mask| mask.has_tool(&tool.name));
+        let tools = self.tool_router.list_all().into_iter().filter(has);
+        let mut all = ListToolsResult::with_all_items(tools.collect());
+        let new = |version| version >= ProtocolVersion::V_2026_07_28;
+        if context.protocol_version().is_some_and(new) {
+            let public = self.client.masks.is_none();
+            all.ttl_ms = Some(0);
+            all.cache_scope = Some(if public {
+                CacheScope::Public
+            } else {
+                CacheScope::Private
+            });
+        }
+        Ok(all)
+    }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let (extensions, tool) = (context.extensions.clone(), request.name.to_string());
+        if self
+            .mask(&extensions)?
+            .is_some_and(|mask| !mask.has_tool(&tool))
+        {
+            let caller = caller::name_in(&extensions).unwrap_or_default();
+            tracing::warn!("[{NAME}] refused {caller} {tool:?}: it is not in the caller's mask");
+            return Err(ErrorData::invalid_params("tool not found", None));
+        }
         let call = ToolCallContext::new(self, request, context);
         let run = caller::called(&extensions, &tool, self.tool_router.call(call));
         // A panic ends the task that rmcp runs this in, and then nobody answers the request. The

@@ -3,6 +3,7 @@ pub mod caller;
 pub mod client;
 pub mod error;
 pub mod log;
+pub mod masks;
 pub mod pagination;
 pub mod pick;
 pub mod retry;
