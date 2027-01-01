@@ -180,9 +180,12 @@ impl Client {
         if let Some(token) = self.auth.token() {
             request = request.bearer_auth(token.expose_secret());
         }
-        let response = request.send().await.map_err(hidden)?;
+        let response = request.send().await.map_err(|e| {
+            self.log_no_answer(&call);
+            hidden(e)
+        })?;
         let status = response.status();
-        tracing::info!("[mcp-github] GET {} -> {status}", call.route.path);
+        self.log_answer(&call, status);
 
         if status.is_redirection() {
             let address = response
@@ -204,6 +207,23 @@ impl Client {
             return Err(GithubError::from_status(status, &self.auth.redact(&text)));
         }
         Ok((response, None))
+    }
+
+    /// A call and its answer, for the log. On a shared server it says who called, and which
+    /// repository it was about.
+    fn log_answer(&self, call: &Call, answer: impl std::fmt::Display) {
+        if self.shared {
+            tracing::info!("[mcp-github] {} -> {answer}", caller::said(call));
+        } else {
+            let route = call.route;
+            tracing::info!("[mcp-github] {} {} -> {answer}", route.method, route.path);
+        }
+    }
+
+    fn log_no_answer(&self, call: &Call) {
+        if self.shared {
+            self.log_answer(call, "no answer");
+        }
     }
 
     /// Whose login it has, for the log.
@@ -286,18 +306,12 @@ impl Client {
                 Ok(response) => response,
                 Err(e) => {
                     // GitHub may have done it all the same.
-                    if self.shared && !reads {
-                        tracing::info!("[mcp-github] {} -> no answer", caller::said(&call));
-                    }
+                    self.log_no_answer(&call);
                     return Err(e.into());
                 }
             };
             let status = response.status();
-            if self.shared && !reads {
-                tracing::info!("[mcp-github] {} -> {status}", caller::said(&call));
-            } else {
-                tracing::info!("[mcp-github] {method} {} -> {status}", call.route.path);
-            }
+            self.log_answer(&call, status);
 
             if status == StatusCode::TOO_MANY_REQUESTS
                 || (status == StatusCode::FORBIDDEN
@@ -634,12 +648,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_log_of_a_shared_server_says_who_changed_what() {
+    async fn the_log_of_a_shared_server_says_who_read_and_changed_what() {
         const COMMENT: Route = Route {
             method: "POST",
             path: "/repos/{}/{}/issues/{}/comments",
         };
+        const FILE: Route = Route {
+            method: "GET",
+            path: "/repos/{}/{}/contents/{*}",
+        };
+        const LOG: Route = Route {
+            method: "GET",
+            path: "/repos/{}/{}/actions/jobs/{}/logs",
+        };
+        const SEARCH: Route = Route {
+            method: "GET",
+            path: "/search/code",
+        };
         let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&api)
+            .await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string("{\"errors\": []}"))
             .mount(&api)
@@ -680,6 +710,15 @@ mod tests {
             dead.send(call()).await.expect_err("nobody there");
             let query = client.graphql(("o", "r", 5), "mutation {}", json!({"t": "TEXT"}));
             query.await.expect_err("it failed");
+
+            let file = || FILE.call(&[&"o", &"r", &"TEXT"]);
+            client.send(file()).await.expect("answer");
+            dead.send(file()).await.expect_err("nobody there");
+            let search = SEARCH.call(&[]).query("q", Some("TEXT"));
+            client.send(search).await.expect("answer");
+            let log = || LOG.call(&[&"o", &"r", &9]);
+            client.stored(log()).await.expect("answer");
+            dead.stored(log()).await.expect_err("nobody there");
         })
         .await;
         let log = String::from_utf8(log.0.lock().expect("log").clone()).expect("text");
@@ -687,6 +726,11 @@ mod tests {
             "alice a_tool \"o/r\" 7 \"ci\\n.yml\" (POST /repos/{}/{}/issues/{}/comments) -> 200 OK",
             "alice a_tool \"o/r\" 7 \"ci\\n.yml\" (POST /repos/{}/{}/issues/{}/comments) -> no answer",
             "alice a_tool \"o/r\" \"#5\" (POST /graphql) -> it failed",
+            "alice a_tool \"o/r\" (GET /repos/{}/{}/contents/{*}) -> 200 OK",
+            "alice a_tool \"o/r\" (GET /repos/{}/{}/contents/{*}) -> no answer",
+            "alice a_tool \"no repository\" (GET /search/code) -> 200 OK",
+            "alice a_tool \"o/r\" 9 (GET /repos/{}/{}/actions/jobs/{}/logs) -> 200 OK",
+            "alice a_tool \"o/r\" 9 (GET /repos/{}/{}/actions/jobs/{}/logs) -> no answer",
         ] {
             assert!(log.contains(line), "{line}\n{log}");
         }

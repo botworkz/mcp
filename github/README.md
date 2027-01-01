@@ -35,7 +35,8 @@ API: what a caller says fills in a segment of it, and never makes another addres
 With `GITHUB_SHARED=true` several callers can share the server and its login, which it then has
 to have. A proxy before it names each in the header `x-caller`, with `a-z`, `0-9` and `-` alone. It
 has to replace what a caller sends in that header, and be the only way to the server: then a caller
-can't choose its own name. A call without such a name is refused, and the log says who changed what.
+can't choose its own name. A call without such a name is refused. The log says who read or changed
+what: the caller, the tool, the repository and the numbers, but no text and no words of a search.
 Nobody can then merge, approve a pull request, or change files and branches.
 
 ### Masks
