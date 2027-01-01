@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use botq_contract::door::{read, request, wanted, Wanted};
+use botq_contract::door::{read, wanted, Wanted};
 use reqwest::blocking::{Client, Response};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -48,8 +48,8 @@ fn serve(mut s: UnixStream, answers: &mut Vec<String>, tell: &Sender<Value>) {
             let mut all = Vec::new();
             s.read_to_end(&mut all).expect("a request");
             let ask = read(&mut &all[..]).expect("a right request");
-            let ask: Value = serde_json::from_str(&request(ask)).expect("JSON");
-            tell.send(ask["req"].clone()).expect("a listener");
+            let ask = serde_json::to_value(ask.req).expect("JSON");
+            tell.send(ask).expect("a listener");
             let answer = answers.remove(0);
             if answer == OPEN {
                 let tell = tell.clone();
@@ -320,7 +320,7 @@ fn wait_sends_progress_and_disconnects_with_the_client() {
     let ended = info("job", "succeeded", json!({"exit_code": 0}));
     let s = Server::new(&[OPEN.into(), ended]);
     let mut open = BufReader::new(s.call("wait", json!({"id": 7})));
-    assert_eq!(s.told(), json!({"op": "wait", "id": 7}));
+    assert_eq!(s.told(), json!({"op": "wait", "id": 7, "sent": false}));
     let mut line = String::new();
     while !line.contains("notifications/progress") {
         line.clear();
@@ -332,7 +332,7 @@ fn wait_sends_progress_and_disconnects_with_the_client() {
     // The job wasn't cancelled, and the next `wait` returns its result.
     let (said, bad) = s.said("wait", json!({"id": 7}));
     assert!(!bad && said.contains("succeeded"), "{said}");
-    assert_eq!(s.told(), json!({"op": "wait", "id": 7}));
+    assert_eq!(s.told(), json!({"op": "wait", "id": 7, "sent": false}));
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn stops_when_told_even_with_a_wait_open() {
     for signal in ["-TERM", "-INT"] {
         let mut s = Server::new(&[OPEN.into()]);
         let open = s.call("wait", json!({"id": 7}));
-        assert_eq!(s.told(), json!({"op": "wait", "id": 7}));
+        assert_eq!(s.told(), json!({"op": "wait", "id": 7, "sent": false}));
         let id = s.child.id().to_string();
         let sent = Command::new("kill").args([signal, &id]).status();
         assert!(sent.expect("kill runs").success());

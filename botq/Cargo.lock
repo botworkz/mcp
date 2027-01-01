@@ -101,7 +101,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "botq-client"
 version = "0.1.0"
-source = "git+https://github.com/botworkz/botq?rev=d61d2e32048c7c7e4b86c1cbb238c22bb01803fa#d61d2e32048c7c7e4b86c1cbb238c22bb01803fa"
+source = "git+https://github.com/botworkz/botq?rev=616a2c1288cd5300e1670a0e84500a72a18a78df#616a2c1288cd5300e1670a0e84500a72a18a78df"
 dependencies = [
  "botq-contract",
  "serde_json",
@@ -110,7 +110,7 @@ dependencies = [
 [[package]]
 name = "botq-contract"
 version = "0.1.0"
-source = "git+https://github.com/botworkz/botq?rev=d61d2e32048c7c7e4b86c1cbb238c22bb01803fa#d61d2e32048c7c7e4b86c1cbb238c22bb01803fa"
+source = "git+https://github.com/botworkz/botq?rev=616a2c1288cd5300e1670a0e84500a72a18a78df#616a2c1288cd5300e1670a0e84500a72a18a78df"
 dependencies = [
  "serde",
  "serde_json",
