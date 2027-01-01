@@ -59,7 +59,8 @@ impl Route {
 /// `..`, or a control character: an address drops line breaks and tabs, which would
 /// leave `..` of a `..\n`.
 ///
-/// Only the route is ever logged: a value can name a private repository.
+/// Only the route is logged: a value can name a private repository. A shared server's log also has
+/// the repository and the numbers, and of the rest only what a tool notes.
 #[derive(Debug, Clone)]
 pub struct Call {
     pub(crate) route: Route,
