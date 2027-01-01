@@ -253,7 +253,9 @@ fn ended(api: &Api, j: &JobInfo) -> String {
 }
 
 fn wait(api: &Api, id: JobId, stop: &Stop) -> Said {
-    match api.wait(id, AWAY, AGAIN, stop) {
+    // Not for its output files to be sent to a sink, which can take long after the job itself.
+    let sent = false;
+    match api.wait(id, sent, AWAY, AGAIN, stop) {
         Ok(Some(j)) => Ok(ended(api, &j)),
         Ok(None) => Err("the wait was cancelled".into()),
         Err(Fault::Refused(m)) => Err(plain(&m)),
